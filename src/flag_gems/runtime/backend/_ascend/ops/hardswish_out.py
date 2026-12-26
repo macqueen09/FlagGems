@@ -35,6 +35,7 @@ import triton.language as tl
 from triton.language.extra.cann import libdevice as _ld
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.libentry import backend_launch_active
 
 from .. import native_runtime
 
@@ -177,6 +178,10 @@ def _slow(y, out, n):
     if not n:
         return
     device = y.get_device()
+    if backend_launch_active():
+        block, grid, mb, fast = _geometry(n, device, y.dtype)[0]
+        _hardswish_stream[grid,](y, out, n, block, fast, multibuffer=mb)
+        return
     key = (device, y.dtype, out.dtype, n)
     plan = _PLANS.get(key)
     if plan is None:
@@ -222,7 +227,13 @@ def run(x, out):
         _strict_copy_into(out, temporary)
         return out
     f = _FAST
-    if x.dtype is f[0] and out.dtype is f[11] and n == f[1] and device == f[2]:
+    if (
+        not backend_launch_active()
+        and x.dtype is f[0]
+        and out.dtype is f[11]
+        and n == f[1]
+        and device == f[2]
+    ):
         xp = x.data_ptr()
         yp = out.data_ptr()
         if f[10] and not ((xp | yp) & 15):

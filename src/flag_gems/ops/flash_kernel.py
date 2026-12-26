@@ -1378,10 +1378,8 @@ def flash_varlen_fwd_kernel(
         k_eos = tl.load(cu_seqlens_k_ptr + bid + 1).to(tl.int32)
         k_bos = tl.load(cu_seqlens_k_ptr + bid).to(tl.int32)
         k_len_cache = k_eos - k_bos
-        # k_offset = k_bos * k_row_stride
     else:
         k_len_cache = seqlen_k
-        # k_offset = bid * k_batch_stride
 
     if is_seqused_k:
         k_len = tl.load(seqused_k_ptr + bid).to(tl.int32)
@@ -1424,7 +1422,16 @@ def flash_varlen_fwd_kernel(
     k_row_offset = (hid // h_hk_ratio) * k_head_stride
     # Shift the k, v pointers to align with the current head
     k_ptr_base = k_ptr + k_row_offset
-    v_ptr_base = v_ptr + k_row_offset
+    v_ptr_base = v_ptr + (hid // h_hk_ratio) * v_head_stride
+    if not is_paged:
+        # Packed sequences index rows. Dense batches can have padding and
+        # distinct K/V strides, so their origins use the batch strides.
+        if is_cu_seqlens_k:
+            k_ptr_seq = k_ptr_base + k_bos * k_row_stride
+            v_ptr_seq = v_ptr_base + k_bos * v_row_stride
+        else:
+            k_ptr_seq = k_ptr_base + bid * k_batch_stride
+            v_ptr_seq = v_ptr_base + bid * v_batch_stride
 
     gQ = tl.make_block_ptr(
         base=q_ptr + q_offset + q_row_offset,
@@ -1476,8 +1483,6 @@ def flash_varlen_fwd_kernel(
             )
         else:
             start_n = n_block * BLOCK_N
-            k_ptr_seq = k_ptr_base + k_bos * k_row_stride
-            v_ptr_seq = v_ptr_base + k_bos * k_row_stride
             gK = tl.make_block_ptr(
                 base=k_ptr_seq,
                 shape=(k_len, d),
@@ -1489,7 +1494,7 @@ def flash_varlen_fwd_kernel(
             gV = tl.make_block_ptr(
                 base=v_ptr_seq,
                 shape=(k_len, d),
-                strides=(k_row_stride, 1),
+                strides=(v_row_stride, 1),
                 offsets=(start_n, 0),
                 block_shape=(BLOCK_N, BLOCK_K),
                 order=(0, 1),
@@ -1572,8 +1577,6 @@ def flash_varlen_fwd_kernel(
             )
         else:
             start_n = n_block * BLOCK_N
-            k_ptr_seq = k_ptr_base + k_bos * k_row_stride
-            v_ptr_seq = v_ptr_base + k_bos * k_row_stride
             gK = tl.make_block_ptr(
                 base=k_ptr_seq,
                 shape=(k_len, d),
@@ -1585,7 +1588,7 @@ def flash_varlen_fwd_kernel(
             gV = tl.make_block_ptr(
                 base=v_ptr_seq,
                 shape=(k_len, d),
-                strides=(k_row_stride, 1),
+                strides=(v_row_stride, 1),
                 offsets=(start_n, 0),
                 block_shape=(BLOCK_N, BLOCK_K),
                 order=(0, 1),

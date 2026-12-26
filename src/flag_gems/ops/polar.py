@@ -206,8 +206,8 @@ logger = logging.getLogger(__name__)
 
 @pointwise_dynamic(
     promotion_methods=[
-        ((0, 1), "DEFAULT"),
-        ((0, 1), "DEFAULT"),
+        (0, 1, "DEFAULT"),
+        (0, 1, "DEFAULT"),
     ],
     num_outputs=2,
 )

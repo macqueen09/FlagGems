@@ -40,7 +40,7 @@ def _max_warps_per_block():
     the cap from the target's warp size instead of hard-coding 32.
     """
     try:
-        warp_size = triton.runtime.driver.active.get_current_target().warp_size
+        warp_size = triton.runtime.driver.active.get_current_target().warp_size or 32
     except Exception:
         warp_size = 32
     max_warps = max(1, 1024 // warp_size)

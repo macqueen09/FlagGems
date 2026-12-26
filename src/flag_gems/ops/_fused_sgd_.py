@@ -115,6 +115,7 @@ def _fused_sgd_kernel(
     is_first_step: tl.constexpr,
     has_grad_scale: tl.constexpr,
     has_found_inf: tl.constexpr,
+    DIRECT_TENSOR: tl.constexpr = False,
 ):
     # One program per BLOCK_SIZE-wide tile of one tensor. A tensor is split into
     # ``ceil(numel / BLOCK_SIZE)`` consecutive programs, and ``block_offset`` holds
@@ -123,25 +124,33 @@ def _fused_sgd_kernel(
     # makes the whole parameter list one launch: the grid covers every tensor
     # instead of the host looping and launching once per parameter.
     pid = tle.program_id(0)
-    lo = 0
-    hi = n_tensors
-    while hi - lo > 1:
-        mid = (lo + hi) // 2
-        if tl.load(block_offset + mid) <= pid:
-            lo = mid
-        else:
-            hi = mid
-    start = tl.load(block_offset + lo)
-    n = tl.load(numel + lo)
+    if DIRECT_TENSOR:
+        # A bounded launch already owns one slice. No address table crosses
+        # the Agent ABI and the scalar update below is shared by both paths.
+        param = param_ptrs
+        grad = grad_ptrs
+        start = 0
+        n = numel
+    else:
+        lo = 0
+        hi = n_tensors
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            if tl.load(block_offset + mid) <= pid:
+                lo = mid
+            else:
+                hi = mid
+        start = tl.load(block_offset + lo)
+        n = tl.load(numel + lo)
+
+        # All tensors in the list share one dtype (enforced on the host), so the raw
+        # address word can be reinterpreted with that element type.
+        param = tl.load(param_ptrs + lo).to(tl.pointer_type(OUT_DTYPE))
+        grad = tl.load(grad_ptrs + lo).to(tl.pointer_type(OUT_DTYPE))
 
     offset = (pid - start) * BLOCK_SIZE
     offsets = offset + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n
-
-    # All tensors in the list share one dtype (enforced on the host), so the raw
-    # address word can be reinterpreted with that element type.
-    param = tl.load(param_ptrs + lo).to(tl.pointer_type(OUT_DTYPE))
-    grad = tl.load(grad_ptrs + lo).to(tl.pointer_type(OUT_DTYPE))
 
     # Skip the step entirely when an inf/nan gradient was observed. ATen tests
     # ``found_inf == 1`` exactly rather than ``> 0``: any other value (2.0
@@ -174,7 +183,10 @@ def _fused_sgd_kernel(
 
     # Momentum update
     if momentum > 0:
-        momentum_buf = tl.load(momentum_ptrs + lo).to(tl.pointer_type(OUT_DTYPE))
+        if DIRECT_TENSOR:
+            momentum_buf = momentum_ptrs
+        else:
+            momentum_buf = tl.load(momentum_ptrs + lo).to(tl.pointer_type(OUT_DTYPE))
         buf_load = tl.load(momentum_buf + offsets, mask=mask, other=0.0).to(ACC_DTYPE)
         if is_first_step:
             buf_new = grad_load
@@ -210,6 +222,10 @@ def _fused_sgd_kernel(
         lr = lr_scalar.to(ACC_DTYPE)
     param_new = param_load - lr * update
     tl.store(param + offsets, param_new.to(OUT_DTYPE), mask=mask)
+
+
+# Optional launch adapter supplied by a backend during registration.
+backend_step = None
 
 
 def _fused_sgd_(
@@ -381,6 +397,26 @@ def _fused_sgd_impl(
     total_blocks = sum(blocks)
     if total_blocks == 0:
         return
+    if backend_step is not None:
+        with torch_device_fn.device(self[0].device):
+            handled = backend_step(
+                _fused_sgd_kernel.fn,
+                self,
+                grads,
+                momentum_buffer_list,
+                lr_base,
+                grad_scale,
+                found_inf,
+                weight_decay,
+                momentum,
+                dampening,
+                nesterov,
+                maximize,
+                is_first_step,
+            )
+        if handled:
+            return
+
     block_offsets = []
     running = 0
     for b in blocks:

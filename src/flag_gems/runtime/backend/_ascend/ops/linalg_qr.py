@@ -177,6 +177,7 @@ def _panel_kernel(
     RM: tl.constexpr,
     PW: tl.constexpr,
     WRITE_R: tl.constexpr,
+    R_TILE: tl.constexpr = 64,
 ):
     pid_b = tl.program_id(0)
     Wb = Wc + pid_b * sWb
@@ -263,8 +264,8 @@ def _panel_kernel(
         # stack, so the n x n upper triangle goes straight to R here, saving
         # a separate copy-out launch.  Same arithmetic-mask store pattern as
         # _triu_copy_cm.
-        rr = tl.arange(0, 64)
-        rc = tl.arange(0, 64)
+        rr = tl.arange(0, R_TILE)
+        rc = tl.arange(0, R_TILE)
         rmask2 = (rr < nb)[:, None] & (rc < nb)[None, :]
         rv = tl.load(Wb + rc[None, :] * ld + rr[:, None], mask=rmask2, other=zero)
         tl.store(
@@ -310,6 +311,8 @@ def _panel_mcta_kernel(
     sTauN,
     RM: tl.constexpr,
     PW: tl.constexpr,
+    PHASE: tl.constexpr = -1,
+    STEP: tl.constexpr = 0,
 ):
     pid_b = tl.program_id(0)
     pid_c = tl.program_id(1)
@@ -334,89 +337,131 @@ def _panel_mcta_kernel(
     # here so it is loop-carried across reflectors.
     dep = tl.minimum(base, 0)
 
-    for jj in range(nb):
+    # In the staged version each launch handles one reflector. The
+    # same-stream kernel boundary replaces one cross-program spin loop.
+    # Preserve the release increments and the externally visible counter.
+    tl.static_assert(PHASE >= -1 and PHASE <= 2)
+    first_step = 0 if PHASE == -1 else STEP
+    stop_step = nb if PHASE == -1 else STEP + 1
+    for jj in range(first_step, stop_step):
         j = j0 + jj
         Wcol = Wb + j * ld
         Vcol = Vb + j * ld
+        if PHASE != 2:
+            col = tl.load(Wcol + rows + dep, mask=rmask, other=zero)
+        if PHASE == -1 or PHASE == 0:
+            pa = tl.sum((rmask & (rows == j)) * col)
+            px = tl.sum((rmask & (rows > j)) * col * col)
+            tl.store(abuf + j * nc + pid_c, pa)
+            tl.store(xbuf + j * nc + pid_c, px)
+            tl.atomic_add(ctr, 1, sem="release")
+            if PHASE == -1:
+                # Barrier spin: an atomic inside the spin loop segfaults CANN 9.0.0's
+                # bishengir-compile, so poll with a volatile load; the loop-free
+                # acquire atomic below restores the read-side ordering.  The loads
+                # of barrier-protected buffers must depend on the spin result (via
+                # dep, always 0): otherwise the 9.0.0 compiler hoists them above
+                # the spin loop and reads stale partials.
+                cw = tl.load(ctr, volatile=True)
+                while cw < cnt + nc:
+                    cw = tl.load(ctr, volatile=True)
+                tl.atomic_add(ctr, 0, sem="acquire")
+                cnt += nc
+                dep = tl.minimum(cw - cnt, 0)
+        if PHASE == -1 or PHASE == 1:
+            alpha = zero
+            xnorm_sq = zero
+            for q in range(nc):
+                alpha += tl.load(abuf + j * nc + q + dep)
+                xnorm_sq += tl.load(xbuf + j * nc + q + dep)
 
-        # band partials for alpha / xnorm of column j
-        col = tl.load(Wcol + rows + dep, mask=rmask, other=zero)
-        pa = tl.sum((rmask & (rows == j)) * col)
-        px = tl.sum((rmask & (rows > j)) * col * col)
-        tl.store(abuf + j * nc + pid_c, pa)
-        tl.store(xbuf + j * nc + pid_c, px)
-        tl.atomic_add(ctr, 1, sem="release")
-        # Barrier spin: an atomic inside the spin loop segfaults CANN 9.0.0's
-        # bishengir-compile, so poll with a volatile load; the loop-free
-        # acquire atomic below restores the read-side ordering.  The loads
-        # of barrier-protected buffers must depend on the spin result (via
-        # dep, always 0): otherwise the 9.0.0 compiler hoists them above
-        # the spin loop and reads stale partials.
-        cw = tl.load(ctr, volatile=True)
-        while cw < cnt + nc:
-            cw = tl.load(ctr, volatile=True)
-        tl.atomic_add(ctr, 0, sem="acquire")
-        cnt += nc
-        dep = tl.minimum(cw - cnt, 0)
+            norm = tl.sqrt(alpha * alpha + xnorm_sq)
+            beta = tl.where(alpha >= zero, -norm, norm)
+            reflect = xnorm_sq > zero
+            reflect_f = tl.where(reflect, one, zero)
+            beta_eff = tl.where(reflect, beta, alpha)
+            tau = tl.where(reflect, (beta - alpha) / beta, zero)
+            denom = alpha - beta
+            denom_safe = tl.where(reflect, denom, one)
+            if pid_c == 0:
+                tl.store(TAUb + j * sTauN, tau)
 
-        alpha = zero
-        xnorm_sq = zero
-        for q in range(nc):
-            alpha += tl.load(abuf + j * nc + q + dep)
-            xnorm_sq += tl.load(xbuf + j * nc + q + dep)
+            v = (rows == j) * one + (rows > j) * (col / denom_safe) * reflect_f
+            tl.store(Vcol + rows, v, mask=rmask)
+            # full-column store (rewrites the tail with identical values): a
+            # single-lane masked store of a broadcast scalar crashes the vector
+            # core on this backend
+            wval = col + (rows == j) * (beta_eff - col)
+            tl.store(Wcol + rows, wval, mask=rmask)
 
-        norm = tl.sqrt(alpha * alpha + xnorm_sq)
-        beta = tl.where(alpha >= zero, -norm, norm)
-        reflect = xnorm_sq > zero
-        reflect_f = tl.where(reflect, one, zero)
-        beta_eff = tl.where(reflect, beta, alpha)
-        tau = tl.where(reflect, (beta - alpha) / beta, zero)
-        denom = alpha - beta
-        denom_safe = tl.where(reflect, denom, one)
-        if pid_c == 0:
-            tl.store(TAUb + j * sTauN, tau)
+            # within-panel apply: band partial of w = v^T X_panel
+            x = tl.load(
+                Wb + (j0 + cols)[None, :] * ld + rows[:, None] + dep,
+                mask=rmask[:, None] & cmask[None, :],
+                other=zero,
+            )
+            pw = tl.sum(v[:, None] * x, axis=0)
+            tl.store(wbuf + (jj * nc + pid_c) * PW + cols, pw, mask=cmask)
+            tl.atomic_add(ctr, 1, sem="release")
+            if PHASE == -1:
+                cw = tl.load(ctr, volatile=True)
+                while cw < cnt + nc:
+                    cw = tl.load(ctr, volatile=True)
+                tl.atomic_add(ctr, 0, sem="acquire")
+                cnt += nc
+                dep = tl.minimum(cw - cnt, 0)
 
-        v = (rows == j) * one + (rows > j) * (col / denom_safe) * reflect_f
-        tl.store(Vcol + rows, v, mask=rmask)
-        # full-column store (rewrites the tail with identical values): a
-        # single-lane masked store of a broadcast scalar crashes the vector
-        # core on this backend
-        wval = col + (rows == j) * (beta_eff - col)
-        tl.store(Wcol + rows, wval, mask=rmask)
+        if PHASE == 2:
+            # These values were published by phase 1, including the
+            # updated diagonal of W and one tau scalar per batch.
+            v = tl.load(Vcol + rows, mask=rmask, other=zero)
+            tau = tl.load(TAUb + j * sTauN)
+            x = tl.load(
+                Wb + (j0 + cols)[None, :] * ld + rows[:, None],
+                mask=rmask[:, None] & cmask[None, :],
+                other=zero,
+            )
+        if PHASE == -1 or PHASE == 2:
+            w = tl.zeros((PW,), dtype=dt)
+            for q in range(nc):
+                w += tl.load(
+                    wbuf + (jj * nc + q) * PW + cols + dep, mask=cmask, other=zero
+                )
+            w = tau * w * cmask * (cols > jj)
+            x = x - v[:, None] * w[None, :]
+            tl.store(
+                Wb + (j0 + cols)[None, :] * ld + rows[:, None],
+                x,
+                mask=rmask[:, None] & cmask[None, :],
+            )
+            tl.atomic_add(ctr, 1, sem="release")
+            if PHASE == -1:
+                cw = tl.load(ctr, volatile=True)
+                while cw < cnt + nc:
+                    cw = tl.load(ctr, volatile=True)
+                tl.atomic_add(ctr, 0, sem="acquire")
+                cnt += nc
+                dep = tl.minimum(cw - cnt, 0)
 
-        # within-panel apply: band partial of w = v^T X_panel
-        x = tl.load(
-            Wb + (j0 + cols)[None, :] * ld + rows[:, None] + dep,
-            mask=rmask[:, None] & cmask[None, :],
-            other=zero,
-        )
-        pw = tl.sum(v[:, None] * x, axis=0)
-        tl.store(wbuf + (jj * nc + pid_c) * PW + cols, pw, mask=cmask)
-        tl.atomic_add(ctr, 1, sem="release")
-        cw = tl.load(ctr, volatile=True)
-        while cw < cnt + nc:
-            cw = tl.load(ctr, volatile=True)
-        tl.atomic_add(ctr, 0, sem="acquire")
-        cnt += nc
-        dep = tl.minimum(cw - cnt, 0)
 
-        w = tl.zeros((PW,), dtype=dt)
-        for q in range(nc):
-            w += tl.load(wbuf + (jj * nc + q) * PW + cols + dep, mask=cmask, other=zero)
-        w = tau * w * cmask * (cols > jj)
-        x = x - v[:, None] * w[None, :]
-        tl.store(
-            Wb + (j0 + cols)[None, :] * ld + rows[:, None],
-            x,
-            mask=rmask[:, None] & cmask[None, :],
-        )
-        tl.atomic_add(ctr, 1, sem="release")
-        cw = tl.load(ctr, volatile=True)
-        while cw < cnt + nc:
-            cw = tl.load(ctr, volatile=True)
-        tl.atomic_add(ctr, 0, sem="acquire")
-        cnt += nc
-        dep = tl.minimum(cw - cnt, 0)
+def _run_mcta_panel(grid, *args, RM, PW):
+    from flag_gems.runtime.backend._ascend.tle.execution import mode as route
+
+    if route() != "agent":
+        _panel_mcta_kernel[grid](*args, RM=RM, PW=PW)
+        return
+    height, first, steps, base, bands, pitch = args[7:13]
+    if (
+        not 0 <= first < first + steps <= height <= RM * bands
+        or bands != grid[1]
+        or not 0 < steps <= PW <= 64
+        or pitch < height
+        or not 0 <= base < 2**31 - 3 * steps * bands
+    ):
+        raise ValueError("inconsistent row bands, strides or counter for segmented QR")
+    for j in range(steps):
+        for phase in range(3):
+            _panel_mcta_kernel[grid](*args, RM=RM, PW=PW, PHASE=phase, STEP=j)
 
 
 # ---------------------------------------------------------------------------
@@ -1162,7 +1207,8 @@ def _ascend_linalg_qr(A, mode, out=None):
                 # no in-kernel R write here: an R-writer tail on this kernel
                 # segfaults bishengir-compile on CANN 9.0.0 (CI), so this
                 # branch keeps the separate triu copy-out below
-                _panel_mcta_kernel[(B, nc2)](
+                _run_mcta_panel(
+                    (B, nc2),
                     Wc2,
                     Vc2,
                     tau2,
@@ -1392,7 +1438,8 @@ def _ascend_linalg_qr(A, mode, out=None):
                     As_, Ws_, Vs_, Ts_, abs_, xbs_, wbs_, cs_ = _bslice(
                         (A_view, Wc, Vc, tau, abuf, xbuf, wbuf, ctr), b0, bn
                     )
-                    _panel_mcta_kernel[(bn, nc)](
+                    _run_mcta_panel(
+                        (bn, nc),
                         Ws_,
                         Vs_,
                         Ts_,

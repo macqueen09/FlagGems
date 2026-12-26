@@ -41,6 +41,8 @@ import triton.language as tl
 from triton import knobs as _knobs
 from triton.runtime import driver as _driver
 
+from flag_gems.utils.libentry import backend_launch_active
+
 logger = logging.getLogger(__name__)
 
 _MAXDIM = 8
@@ -340,7 +342,8 @@ def _flat_launch(src_arg, dst_arg, n, to_bool):
     )
     s_addr = src_arg.data_ptr()
     d_addr = dst_arg.data_ptr()
-    compiled = _FAST_FLAT.get(key)
+    backend = backend_launch_active()
+    compiled = None if backend else _FAST_FLAT.get(key)
     if compiled is not None and not ((s_addr | d_addr) & 15):
         vals = (s_addr, d_addr, n, block, even, to_bool, idx64)
         if _direct_launch(_FAST_FLAT, key, compiled, grid, vals):
@@ -354,7 +357,7 @@ def _flat_launch(src_arg, dst_arg, n, to_bool):
         TO_BOOL=to_bool,
         IDX64=idx64,
     )
-    if not ((s_addr | d_addr) & 15):
+    if not backend and not ((s_addr | d_addr) & 15):
         _FAST_FLAT[key] = kernel
 
 
@@ -375,7 +378,8 @@ def _grouped_flat_copy(pairs, n, dt_code, itemsize):
             srcs.append(srcs[0])
         grid = (ntiles, k)
         addrs = srcs + dsts
-        compiled = _FAST_LAUNCH.get(fast_key)
+        backend = backend_launch_active()
+        compiled = None if backend else _FAST_LAUNCH.get(fast_key)
         launched = False
         if compiled is not None and not any(a & 15 for a in addrs):
             # Same specialization as the compiled kernel: reuse it directly.
@@ -427,7 +431,7 @@ def _grouped_flat_copy(pairs, n, dt_code, itemsize):
                 EVEN=even,
                 DT=dt_code,
             )
-            if not any(a & 15 for a in addrs):
+            if not backend and not any(a & 15 for a in addrs):
                 _FAST_LAUNCH[fast_key] = kernel
 
 

@@ -115,9 +115,10 @@ def log_normal_kernel_small(
     std,
     philox_seed,
     philox_offset,
+    BLOCK: tl.constexpr = _SMALL_BLOCK,
 ):
     _log_normal_kernel_impl(
-        out_ptr, N, mean, std, philox_seed, philox_offset, BLOCK=_SMALL_BLOCK
+        out_ptr, N, mean, std, philox_seed, philox_offset, BLOCK=BLOCK
     )
 
 

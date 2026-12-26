@@ -24,6 +24,7 @@ from triton.runtime import driver as _triton_driver
 
 from flag_gems.utils import libentry
 from flag_gems.utils import triton_lang_extension as tle
+from flag_gems.utils.libentry import backend_launch_active
 
 try:  # Triton >= 3.6 exposes launch hooks through ``triton.knobs``.
     from triton import knobs as _triton_knobs
@@ -368,7 +369,8 @@ def _nested_from_padded_tensor_backward(grad_values, offsets, padded_shape, ragg
         grad_values.data_ptr() & 15 == 0,
         offsets.data_ptr() & 15 == 0,
     )
-    replay = _LAUNCH_FAST_PATH.get(fast_key)
+    backend = backend_launch_active()
+    replay = None if backend else _LAUNCH_FAST_PATH.get(fast_key)
     if replay is not None and _hooks_absent():
         try:
             replay(grad_values, offsets, grad_padded, S)
@@ -382,7 +384,7 @@ def _nested_from_padded_tensor_backward(grad_values, offsets, padded_shape, ragg
     kernel_cache = None
     known_keys = None
     device = 0
-    if not _LAUNCH_FAST_DISABLED[0]:
+    if not backend and not _LAUNCH_FAST_DISABLED[0]:
         try:
             device = _triton_driver.active.get_current_device()
             # ``@libentry`` wraps the JIT function; the compiled-kernel cache

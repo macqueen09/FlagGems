@@ -63,6 +63,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.libentry import backend_launch_active
+
 logger = logging.getLogger(__name__)
 
 _BLOCK_MIN = 1024
@@ -614,7 +616,7 @@ def _dispatch(A, n, nan, posinf, neginf, fast):
         _launch_strided(A, n, nan, posinf, neginf)
         return
     key = (A.dtype, n, fast)
-    entry = _ENTRIES.get(key)
+    entry = _FAIL if backend_launch_active() else _ENTRIES.get(key)
     if entry is None:
         entry = _build_entry(A, n, fast)
         _ENTRIES[key] = entry
@@ -664,7 +666,13 @@ def _legacy_run(A, nan=None, posinf=None, neginf=None):
         fast = A.element_size() == 2 and posinf >= finfo.max and neginf <= finfo.min
     if nan is None:
         nan = 0.0
-    if default and A.is_contiguous() and not (A.data_ptr() & 15) and _early_ok():
+    if (
+        default
+        and A.is_contiguous()
+        and not (A.data_ptr() & 15)
+        and _early_ok()
+        and not backend_launch_active()
+    ):
         fire = _build_default(A, n)
         if fire is not None:
             _EARLY.setdefault(A.dtype, {})[n] = fire
@@ -675,7 +683,7 @@ def _legacy_run(A, nan=None, posinf=None, neginf=None):
 
 
 def run(A, nan=None, posinf=None, neginf=None):
-    if posinf is None and neginf is None:
+    if posinf is None and neginf is None and not backend_launch_active():
         plans = _EARLY.get(A.dtype)
         if plans is not None:
             fire = plans.get(A.numel())

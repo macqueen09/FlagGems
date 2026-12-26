@@ -54,29 +54,14 @@ def histc_kernel(
     # Compute bin range
     bin_width = (max_val - min_val) / bins
 
-    # Compute bin indices
-    # Elements equal to max_val go to the last bin (bins - 1)
-    # Elements outside [min_val, max_val] or NaN are ignored
-    bin_idx = ((inp_val - min_val) / bin_width).to(tl.int32)
-
-    # Clamp to valid range [0, bins-1] for elements in range
-    # Elements outside range or NaN should be excluded
-    in_range = (inp_val >= min_val) & (inp_val <= max_val)
-
-    # Handle edge case: elements exactly equal to max go to last bin
-    bin_idx = tl.where(inp_val == max_val, bins - 1, bin_idx)
-    bin_idx = tl.where(bin_idx < 0, 0, bin_idx)
-    bin_idx = tl.where(bin_idx >= bins, bins - 1, bin_idx)
-
-    # Only count elements in range (excludes NaN via the comparison)
-    valid_mask = mask & in_range
-
-    # Atomic add to histogram bins
-    # We need to iterate through each element and add to the appropriate bin
-    for i in range(BLOCK_SIZE):
-        if tl.load(valid_mask.to(tl.int8).reshape(BLOCK_SIZE) + i) != 0:
-            idx = tl.load(bin_idx.reshape(BLOCK_SIZE) + i)
-            tl.atomic_add(out_ptr + idx, 1.0, sem="relaxed")
+    # Convert finite in-range values only. Invalid lanes use an in-bounds
+    # dummy address and their atomic update stays masked.
+    valid = mask & (inp_val >= min_val) & (inp_val <= max_val)
+    scaled = tl.where(valid, (inp_val - min_val) / bin_width, 0.0)
+    idx = tl.minimum(tl.maximum(scaled.to(tl.int32), 0), bins - 1)
+    idx = tl.where(inp_val == max_val, bins - 1, idx)
+    update = tl.full((BLOCK_SIZE,), 1, out_ptr.dtype.element_ty)
+    tl.atomic_add(out_ptr + idx, update, mask=valid, sem="relaxed")
 
 
 @libentry()
@@ -103,14 +88,14 @@ def histc_kernel_simple(
     # Convert to float32 for computation
     inp_val = inp_val.to(tl.float32)
 
-    # Compute bin indices using multiplication to avoid float division precision loss
-    bin_idx = tl.floor((inp_val - min_val) * bins / (max_val - min_val)).to(tl.int64)
+    # Mask invalid data before converting to integers. Masking the final
+    # atomic alone would still cast the NaN padding on the tail.
+    in_range = (inp_val >= min_val) & (inp_val <= max_val)
+    scaled = (inp_val - min_val) * bins / (max_val - min_val)
+    bin_idx = tl.floor(tl.where(mask & in_range, scaled, 0.0)).to(tl.int64)
 
     # Handle edge case: elements exactly equal to max go to last bin
     bin_idx = tl.where(inp_val == max_val, bins - 1, bin_idx)
-
-    # Check if elements are in valid range (excludes NaN)
-    in_range = (inp_val >= min_val) & (inp_val <= max_val)
 
     # Clamp bin indices to valid range
     bin_idx = tl.where(bin_idx < 0, 0, bin_idx)

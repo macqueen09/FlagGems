@@ -27,6 +27,8 @@ import triton
 import triton.language as tl
 from triton.runtime import driver
 
+from flag_gems.utils.libentry import backend_launch_active
+
 logger = logging.getLogger(__name__)
 
 _MAGIC = 12582912.0  # 1.5 * 2**23
@@ -172,6 +174,10 @@ def _slow(x, decimals, out):
         )
         return out
     device = x.get_device()
+    if backend_launch_active():
+        block, grid = _geometry(n, device)
+        _round_stream[grid,](x, out, n, decimals, BLOCK=block)
+        return out
     key = (device, x.dtype, out.dtype, n, decimals)
     plan = _PLANS.get(key)
     if plan is None:
@@ -211,7 +217,8 @@ def run(input, *, decimals=0, out=None):
         raise ValueError("输入与out设备不同")
     f = _FAST
     if (
-        input.dtype is f[0]
+        not backend_launch_active()
+        and input.dtype is f[0]
         and f[7] is not None
         and decimals == f[4]
         and out is not None

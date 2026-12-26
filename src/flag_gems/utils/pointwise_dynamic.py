@@ -1338,6 +1338,9 @@ class PointwiseDynamicFunction:
     The generated code are written out to the cache directory (defaults to ~/.flaggems).
     """
 
+    # Optional backend specialization after normal shape/type preparation.
+    backend_executor = None
+
     def __init__(self, op_desc: FunctionSchema, scalar_fn: JITFunction, config=None):
         self.fx = op_desc
 
@@ -1410,8 +1413,11 @@ class PointwiseDynamicFunction:
     def _call_real_impl(self, *args, **kwargs):
         """Single entry point for real kernel invocation."""
         ndim, args, kwargs = self.prepare_args(*args, **kwargs)
-        overload = self.instantiate(ndim)
-        out = overload(*args, **kwargs)
+        executor = type(self).backend_executor
+        out = executor(self, args, kwargs) if executor is not None else NotImplemented
+        if out is NotImplemented:
+            overload = self._instantiate_native(ndim)
+            out = overload(*args, **kwargs)
         # Record allocated outputs so that a subsequent graph-capture run can
         # reuse the same buffers instead of calling empty_like / empty.
         if not self._is_capturing():
@@ -1816,6 +1822,50 @@ class PointwiseDynamicFunction:
         return kernel_name, wrapper_name, file_path
 
     def instantiate(self, ndim):
+        # Direct overload calls (e.g. diagonal, flip and stack) already have
+        # their rank, strides and destinations. Preserve this ABI and never
+        # repeat prepare_args, which would broadcast and allocate again.
+        if type(self).backend_executor is None:
+            return self._instantiate_native(ndim)
+
+        def overload(*args, **kwargs):
+            executor = type(self).backend_executor
+            if executor is not None:
+                names = tuple(f"out{i}" for i in range(self.fx.num_outputs()))
+                if len(args) != self.fx.num_inputs() or set(kwargs) != set(names):
+                    raise TypeError(
+                        "expected positional inputs and named output buffers"
+                    )
+                values = args + tuple(kwargs[k] for k in names)
+                views = []
+                for i, value in enumerate(values):
+                    if i < len(args) and not self.fx.is_tensor(i):
+                        views.append(value)
+                        continue
+                    view = (
+                        StridedBuffer(value)
+                        if isinstance(value, torch.Tensor)
+                        else value
+                    )
+                    if (
+                        tuple(view.shape) != tuple(values[-1].shape)
+                        or len(view.shape) != ndim
+                    ):
+                        raise ValueError("operand shapes mismatch")
+                    views.append(view)
+                buffers = dict(zip(names, views[len(args) :]))
+                result = executor(self, tuple(views[: len(args)]), buffers)
+                if result is not NotImplemented:
+                    return (
+                        kwargs["out0"]
+                        if len(names) == 1
+                        else tuple(kwargs[k] for k in names)
+                    )
+            return self._instantiate_native(ndim)(*args, **kwargs)
+
+        return overload
+
+    def _instantiate_native(self, ndim):
         # NOTE: manually instantiated overload does not have `prepare_args` as
         # preprocessing, so you have to manually allocate output and make sure that
         # the inputs & ouputs actually fits the manually instantiated overload
@@ -1925,9 +1975,9 @@ class PointwiseDynamicFunction:
         accepted, so different token counts reuse the same materialization.
         """
 
-        key = f"{ndim}_{self.config.prefer_block_pointer}"
+        key = f"{ndim}_{self.config.prefer_block_pointer}_{self.config.balance_grid}"
         if key not in self._materialization_cache:
-            self.instantiate(ndim)
+            self._instantiate_native(ndim)
         return self._materialization_cache[key]
 
     def get_kernel_info(self, ndim: int) -> KernelInfo:
@@ -1948,7 +1998,7 @@ class PointwiseDynamicFunction:
 
         # Ensure the kernel is instantiated
         if key not in self._kernel_info_cache:
-            self.instantiate(ndim)
+            self._instantiate_native(ndim)
 
         return self._kernel_info_cache[key]
 

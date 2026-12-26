@@ -118,51 +118,23 @@ def var_mean_welford_kernel_simple(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    # 程序ID映射
-    pid = ext.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)[:, None]
-    X = X + pid * N
-    Var = Var + pid
-    Mean = Mean + pid
-    row_mask = pid < M
-
-    # 每行单独处理
-    for row in range(BLOCK_M):
-        if row < BLOCK_M:
-            current_row_mask = (tl.arange(0, BLOCK_M) == row)[:, None] & row_mask
-
-            if tl.sum(current_row_mask.to(tl.int32)) > 0:
-                # 初始化当前行的统计量
-                running_mean = 0.0
-                running_M = 0.0
-                count = 0
-
-                # 按块处理当前行
-                for off in range(0, N, BLOCK_N):
-                    cols = off + tl.arange(0, BLOCK_N)
-                    col_mask = cols < N
-
-                    # 加载数据
-                    x_vals = tl.load(X + row * N + cols, col_mask, other=0.0).to(
-                        tl.float32
-                    )
-
-                    # 对块内每个有效元素进行在线更新
-                    for i in range(BLOCK_N):
-                        if i < BLOCK_N and (off + i) < N:
-                            count += 1
-                            x = x_vals[i]
-
-                            delta = x - running_mean
-                            running_mean += delta / count
-                            delta2 = x - running_mean
-                            running_M += delta * delta2
-
-                # 计算方差
-                variance = running_M / (N - correction) if N > correction else 0.0
-
-                # 存储结果
-                tl.store(Mean + row, running_mean, current_row_mask[:, 0])
-                tl.store(Var + row, variance, current_row_mask[:, 0])
+    # Keep one independent state per row. A register tile is not a pointer
+    # and cannot be addressed by a runtime Python subscript.
+    row = ext.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    valid = row < M
+    mean = tl.zeros((BLOCK_M,), tl.float32)
+    m2 = tl.zeros((BLOCK_M,), tl.float32)
+    for start in range(0, N, BLOCK_N):
+        for i in range(tl.minimum(BLOCK_N, N - start)):
+            col = start + i
+            value = tl.load(X + row * N + col, valid, other=0.0).to(tl.float32)
+            delta = value - mean
+            mean += delta / (col + 1)
+            m2 += delta * (value - mean)
+    denominator = tl.maximum(N - correction, 0)
+    variance = m2 / denominator
+    tl.store(Mean + row, tl.where(N > 0, mean, float("nan")), valid)
+    tl.store(Var + row, variance, valid)
 
 
 @libentry()

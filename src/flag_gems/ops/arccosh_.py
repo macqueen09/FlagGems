@@ -40,6 +40,7 @@ import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
 from flag_gems.utils import pointwise_dynamic
+from flag_gems.utils.libentry import backend_launch_active
 
 logger = logging.getLogger(__name__)
 
@@ -249,6 +250,9 @@ def _launcher(kern, grid, num_warps, consts, tag=()):
         return kern[(grid_x,)](*args, *consts, num_warps=num_warps)
 
     def launch(*args):
+        if backend_launch_active():
+            jit_launch(*args)
+            return
         dev = torch_device_fn.current_device()
         st = _LAUNCH_STATE.get(key)
         if st is not None and st[0] == dev:

@@ -31,6 +31,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.libentry import backend_launch_active
+
 logger = logging.getLogger(__name__)
 
 _MAXRANK = 8
@@ -645,7 +647,7 @@ def _launch_flat(jitfn, key, grid, block, a, b, n, *extra):
     handle cannot be built the regular JIT call is used instead.
     """
     global _DIRECT
-    if _DIRECT:
+    if _DIRECT and not backend_launch_active():
         ent = _LAUNCHERS.get(key)
         if ent is None:
             try:

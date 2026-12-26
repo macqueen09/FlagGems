@@ -81,119 +81,165 @@ def _sort_stream(
     W: tl.constexpr,
     FINAL: tl.constexpr,
     DESC: tl.constexpr,
+    TILE_FINAL: tl.constexpr = False,
 ):
     task = tl.program_id(0)
-    start = task % GROUPS * 4 * RUN
-    row = task // GROUPS * N
-    count = tl.minimum(4 * RUN, N - start)
-    buf = tle.dsa.alloc([8 * W], dtype=tl.float32, mem_addr_space=tle.dsa.ascend.UB)
-    merged = tle.dsa.alloc([8 * W], dtype=tl.float32, mem_addr_space=tle.dsa.ascend.UB)
-    # Use an explicit UB output for per-run consumption across iterations.
-    counts = tle.dsa.alloc([4], dtype=tl.int32, mem_addr_space=tle.dsa.ascend.UB)
-    p0 = 0
-    p1 = RUN
-    p2 = 2 * RUN
-    p3 = 3 * RUN
-    pos = 0
-    # The merge stops once one input window is exhausted. Advance by the
-    # actual counts rather than discarding the unconsumed window suffixes.
-    while pos < count:
-        n0 = tl.minimum(W, tl.minimum(RUN, count) - p0)
-        n1 = tl.maximum(0, tl.minimum(W, tl.minimum(2 * RUN, count) - p1))
-        n2 = tl.maximum(0, tl.minimum(W, tl.minimum(3 * RUN, count) - p2))
-        n3 = tl.maximum(0, tl.minimum(W, count - p3))
-        base = row + start
-        words = tl.arange(0, 2 * W)
-        if n0 > 0:
-            tle.dsa.copy(
-                Src + (base + p0) * 2 + words,
-                tle.dsa.subview(buf, [0 * W], [2 * W], [1]),
-                [2 * n0],
-            )
-        if n1 > 0:
-            tle.dsa.copy(
-                Src + (base + p1) * 2 + words,
-                tle.dsa.subview(buf, [2 * W], [2 * W], [1]),
-                [2 * n1],
-            )
-        if n2 > 0:
-            tle.dsa.copy(
-                Src + (base + p2) * 2 + words,
-                tle.dsa.subview(buf, [4 * W], [2 * W], [1]),
-                [2 * n2],
-            )
-        if n3 > 0:
-            tle.dsa.copy(
-                Src + (base + p3) * 2 + words,
-                tle.dsa.subview(buf, [6 * W], [2 * W], [1]),
-                [2 * n3],
-            )
-        ways = (
-            (n0 > 0).to(tl.int32)
-            + (n1 > 0).to(tl.int32)
-            + (n2 > 0).to(tl.int32)
-            + (n3 > 0).to(tl.int32)
-        )
-        _, consumed = tle_raw.call(
-            "ascend_merge_exhaust_sort4",
-            tle.dsa.to_tensor(buf),
-            ways,
-            0,
+    if TILE_FINAL:
+        # The caller owns a whole row of W valid proposals. Merge the
+        # already ordered runs in one stable pass and recover the original
+        # element bits, including signed zero and non-canonical NaNs.
+        tl.static_assert(FINAL)
+        lane = tl.arange(0, W)
+        words = task * (2 * W) + tl.arange(0, 2 * W)
+        pairs = tle.dsa.load(Src + words)
+        keys, tags = tle_raw.call(
+            "ascend_unpack_sort",
+            pairs,
             W,
-            2 * W,
-            3 * W,
-            n0,
-            n1,
-            n2,
-            n3,
-            out=[tle.dsa.to_tensor(merged), tle.dsa.to_tensor(counts)],
+            out=[tl.zeros([W], tl.float32), tl.zeros([W], tl.int32)],
         )
-        p0 += al.get_element(consumed, (0,))
-        p1 += al.get_element(consumed, (1,))
-        p2 += al.get_element(consumed, (2,))
-        p3 += al.get_element(consumed, (3,))
-        # Each cursor includes its initial offset of 0, RUN, 2*RUN or 3*RUN.
-        end = p0 + p1 + p2 + p3 - 6 * RUN
-        if FINAL:
-            for i in range(0, end - pos, W):
-                size = tl.minimum(W, end - pos - i)
-                part = tle.dsa.subview(merged, [i * 2], [2 * W], [1])
-                val, idx = tle_raw.call(
-                    "ascend_unpack_sort",
-                    tle.dsa.to_tensor(part),
-                    size,
-                    out=[tl.zeros([W], tl.float32), tl.zeros([W], tl.int32)],
+        packed = tle_raw.call(
+            "ascend_sort_1d_pack",
+            keys,
+            tl.zeros([4 * W], tl.float32),
+            True,
+            W,
+            0,
+            0,
+            out=tl.zeros([2 * W], tl.float32),
+        )
+        _, order = tle_raw.call(
+            "ascend_unpack_sort",
+            packed,
+            W,
+            out=[tl.zeros([W], tl.float32), tl.zeros([W], tl.int32)],
+        )
+        index = tl.gather(tags, order, axis=0)
+        pos = task * W + lane
+        row_values = tle.dsa.load(X + pos)
+        result = tl.gather(row_values, index, axis=0)
+        tle.dsa.store(Y + pos, result.to(Y.dtype.element_ty, bitcast=True))
+        tle.dsa.store(I + pos, index.to(tl.int64))
+    else:
+        start = task % GROUPS * 4 * RUN
+        row = task // GROUPS * N
+        count = tl.minimum(4 * RUN, N - start)
+        buf = tle.dsa.alloc([8 * W], dtype=tl.float32, mem_addr_space=tle.dsa.ascend.UB)
+        merged = tle.dsa.alloc(
+            [8 * W], dtype=tl.float32, mem_addr_space=tle.dsa.ascend.UB
+        )
+        # Use an explicit UB output for per-run consumption across iterations.
+        counts = tle.dsa.alloc([4], dtype=tl.int32, mem_addr_space=tle.dsa.ascend.UB)
+        p0 = 0
+        p1 = RUN
+        p2 = 2 * RUN
+        p3 = 3 * RUN
+        pos = 0
+        # The merge stops once one input window is exhausted. Advance by the
+        # actual counts rather than discarding the unconsumed window suffixes.
+        while pos < count:
+            n0 = tl.minimum(W, tl.minimum(RUN, count) - p0)
+            n1 = tl.maximum(0, tl.minimum(W, tl.minimum(2 * RUN, count) - p1))
+            n2 = tl.maximum(0, tl.minimum(W, tl.minimum(3 * RUN, count) - p2))
+            n3 = tl.maximum(0, tl.minimum(W, count - p3))
+            base = row + start
+            words = tl.arange(0, 2 * W)
+            if n0 > 0:
+                tle.dsa.copy(
+                    Src + (base + p0) * 2 + words,
+                    tle.dsa.subview(buf, [0 * W], [2 * W], [1]),
+                    [2 * n0],
                 )
-                lane = tl.arange(0, W)
-                dst = base + pos + i + lane
-                if not DESC:
-                    val = (val.to(tl.int32, bitcast=True) ^ (-2147483648)).to(
-                        tl.float32, bitcast=True
-                    )
-                unusual = ((val != val) | (val == 0)) & (lane < size)
-                converted = val.to(X.dtype.element_ty).to(
-                    Y.dtype.element_ty, bitcast=True
+            if n1 > 0:
+                tle.dsa.copy(
+                    Src + (base + p1) * 2 + words,
+                    tle.dsa.subview(buf, [2 * W], [2 * W], [1]),
+                    [2 * n1],
                 )
-                if tl.sum(unusual.to(tl.int32), 0) > 0:
-                    original = tl.load(X + row + idx, unusual, other=0)
-                    converted = tl.where(
-                        unusual,
-                        original.to(Y.dtype.element_ty, bitcast=True),
-                        converted,
-                    )
-                tl.store(Y + dst, converted, lane < size)
-                tl.store(I + dst, idx.to(tl.int64), lane < size)
-        else:
-            offsets = tl.arange(0, 8 * W)
-            tl.store(
-                Dst + 2 * (base + pos) + offsets,
-                tle.dsa.to_tensor(merged),
-                offsets < (end - pos) * 2,
+            if n2 > 0:
+                tle.dsa.copy(
+                    Src + (base + p2) * 2 + words,
+                    tle.dsa.subview(buf, [4 * W], [2 * W], [1]),
+                    [2 * n2],
+                )
+            if n3 > 0:
+                tle.dsa.copy(
+                    Src + (base + p3) * 2 + words,
+                    tle.dsa.subview(buf, [6 * W], [2 * W], [1]),
+                    [2 * n3],
+                )
+            ways = (
+                (n0 > 0).to(tl.int32)
+                + (n1 > 0).to(tl.int32)
+                + (n2 > 0).to(tl.int32)
+                + (n3 > 0).to(tl.int32)
             )
-        pos = end
+            _, consumed = tle_raw.call(
+                "ascend_merge_exhaust_sort4",
+                tle.dsa.to_tensor(buf),
+                ways,
+                0,
+                W,
+                2 * W,
+                3 * W,
+                n0,
+                n1,
+                n2,
+                n3,
+                out=[tle.dsa.to_tensor(merged), tle.dsa.to_tensor(counts)],
+            )
+            p0 += al.get_element(consumed, (0,))
+            p1 += al.get_element(consumed, (1,))
+            p2 += al.get_element(consumed, (2,))
+            p3 += al.get_element(consumed, (3,))
+            # Each cursor includes its initial offset of 0, RUN, 2*RUN or 3*RUN.
+            end = p0 + p1 + p2 + p3 - 6 * RUN
+            if FINAL:
+                for i in range(0, end - pos, W):
+                    size = tl.minimum(W, end - pos - i)
+                    part = tle.dsa.subview(merged, [i * 2], [2 * W], [1])
+                    val, idx = tle_raw.call(
+                        "ascend_unpack_sort",
+                        tle.dsa.to_tensor(part),
+                        size,
+                        out=[tl.zeros([W], tl.float32), tl.zeros([W], tl.int32)],
+                    )
+                    lane = tl.arange(0, W)
+                    dst = base + pos + i + lane
+                    if not DESC:
+                        val = (val.to(tl.int32, bitcast=True) ^ (-2147483648)).to(
+                            tl.float32, bitcast=True
+                        )
+                    unusual = ((val != val) | (val == 0)) & (lane < size)
+                    converted = val.to(X.dtype.element_ty).to(
+                        Y.dtype.element_ty, bitcast=True
+                    )
+                    if tl.sum(unusual.to(tl.int32), 0) > 0:
+                        original = tl.load(X + row + idx, unusual, other=0)
+                        converted = tl.where(
+                            unusual,
+                            original.to(Y.dtype.element_ty, bitcast=True),
+                            converted,
+                        )
+                    tl.store(Y + dst, converted, lane < size)
+                    tl.store(I + dst, idx.to(tl.int64), lane < size)
+            else:
+                offsets = tl.arange(0, 8 * W)
+                tl.store(
+                    Dst + 2 * (base + pos) + offsets,
+                    tle.dsa.to_tensor(merged),
+                    offsets < (end - pos) * 2,
+                )
+            pos = end
 
 
 def sort_long_rows(x, descending):
+    from ..tle import mode
+
+    if mode() == "agent":
+        from ..tle.selection import sort
+
+        return sort(x, descending=descending)
     block = 4096
     window = 1024
     n = x.shape[-1]

@@ -337,6 +337,8 @@ def grouped_mm_backward(grad_output, mat1, mat2, offs=None):
     with torch_device_fn.device(grad_output.device):
         use_tma_d1 = (
             _HAS_TMA
+            # Ascend can import TensorDescriptor without a TMA engine.
+            and grad_output.device.type != "npu"
             and M * K > 3_000_000
             and grad_output.stride(1) == 1
             and grad_output.stride(0) == N

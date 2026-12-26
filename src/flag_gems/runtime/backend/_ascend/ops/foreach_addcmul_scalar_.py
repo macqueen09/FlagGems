@@ -44,6 +44,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.libentry import backend_launch_active
+
 logger = logging.getLogger(__name__)
 
 try:  # lower-level launch plumbing (validated on this target)
@@ -368,7 +370,7 @@ def _direct_launch(jit_fn, tag, vals, tensors, ptrs, nl, exact, grid):
     binary depends on: the constexpr values, the argument dtypes, the exact int
     values and the pointer alignment classes Triton specializes on.
     """
-    if not _DIRECT_OK:
+    if not _DIRECT_OK or backend_launch_active():
         return False
     dev = _driver.active.get_current_device()
     key = (

@@ -129,19 +129,23 @@ def _ssst_kernel(
     sm0,
     sm1,
     IS_ABS: tl.constexpr,
+    PATCH: tl.constexpr = 8,
 ):
+    # Each 4x4 tile owns a disjoint two-byte quadrant of an eight-byte mask.
+    tl.static_assert(PATCH == 1 or PATCH == 2 or PATCH == 4 or PATCH == 8)
     pid_r = tl.program_id(0)
     pid_c = tl.program_id(1)
-    row0 = pid_r * 32
-    col0 = pid_c * 32
+    row0 = pid_r * (4 * PATCH)
+    col0 = pid_c * (4 * PATCH)
 
-    lane_ = tl.arange(0, 16)[:, None, None]  # (16,1,1)
-    ti = tl.arange(0, 8)[None, :, None]  # (1,8,1)
-    tj = tl.arange(0, 8)[None, None, :]  # (1,1,8)
+    lane_ = tl.arange(0, 16)[:, None, None]
+    axis = tl.arange(0, PATCH)
+    ti = axis[None, :, None]
+    tj = axis[None, None, :]
     lr = lane_ // 4
     lc = lane_ % 4
 
-    # Load the 16 lanes of every 4x4 tile in the 8x8 tile patch.
+    # Load the 16 lanes of every 4x4 tile in the patch.
     # lane = r_in * 4 + c_in
     rr = row0 + ti * 4 + lr
     cc = col0 + tj * 4 + lc
@@ -157,26 +161,32 @@ def _ssst_kernel(
         xr = tl.abs(xr)
     xb = xr.to(tl.int16, bitcast=True).to(tl.int32)
     key16 = tl.where(xb < 0, (~xb) & 0xFFFF, (xb & 0xFFFF) | 0x8000)
-    K = (key16 << 4) | (lane_ + tl.zeros((1, 8, 8), tl.int32))
+    K = (key16 << 4) | (lane_ + tl.zeros((1, PATCH, PATCH), tl.int32))
+    # Split once. A tuple of SSA values lets each static comparator
+    # consume exactly two keys, without a pair of full reductions or
+    # a 16-lane broadcast for every step in the sorting network.
+    keys = ()
+    for z in tl.static_range(16):
+        keys = keys + (tl.sum(tl.where(lane_ == z, K, 0), 0),)
     for e in tl.static_range(len(_NET16_A)):
-        i = _NET16_A[e]
-        j = _NET16_B[e]
-        ki = tl.sum(tl.where(lane_ == i, K, 0), 0)
-        kj = tl.sum(tl.where(lane_ == j, K, 0), 0)
+        ki = keys[_NET16_A[e]]
+        kj = keys[_NET16_B[e]]
         sw = ~((ki >> 4) < (kj >> 4))
         nki = tl.where(sw, kj, ki)
         nkj = tl.where(sw, ki, kj)
-        K = tl.where(lane_ == i, nki[None, :, :], K)
-        K = tl.where(lane_ == j, nkj[None, :, :], K)
-
-    # Recover the original lane order from the sorted keys.
-    P = K & 0xF
+        keys = (
+            keys[: _NET16_A[e]]
+            + (nki,)
+            + keys[_NET16_A[e] + 1 : _NET16_B[e]]
+            + (nkj,)
+            + keys[_NET16_B[e] + 1 :]
+        )
 
     # LargestValuesGreedy: visit from the largest, keep while row/col
     # counts are below 2.
-    S = tl.zeros((16, 8, 8), tl.int32)
+    S = tl.zeros((16, PATCH, PATCH), tl.int32)
     for step in tl.static_range(15, -1, -1):
-        which = tl.sum(tl.where(lane_ == step, P, 0), 0)  # (8,8)
+        which = keys[step] & 0xF
         r4 = which // 4
         c4 = which % 4
         crow = tl.sum(S * ((lr == r4[None, :, :]).to(tl.int32)), 0)
@@ -210,12 +220,14 @@ def _ssst_kernel(
                 one, tl.where(c0 < 2, c0 | ((c0 ^ 1) << 2), (c0 ^ 1) | (c0 << 2)), 0
             ),
         )
-        pr = row0 + ti * 4 + a
-        qrow = (row0 + ti * 4 + a)[:, None]
-        qcol = (pid_c * 8 + tj)[None, :]
+        # The lane reduction drops axis zero. Rebuild the coordinates
+        # in the two remaining dimensions, including for transposed stores.
+        pr = row0 + axis[:, None] * 4 + a
+        qrow = pr
+        qcol = pid_c * PATCH + axis[None, :]
         tl.store(qbuf_ptr + qrow * qb_stride + qcol, qv.to(tl.int16))
         for s in tl.static_range(2):
-            pc = pid_c * 16 + tj * 2 + s
+            pc = pid_c * (2 * PATCH) + axis[None, :] * 2 + s
             offs = packed_ptr + pr * spm + pc
             val = g0 if s == 0 else g1
             tl.store(offs, val.to(ty))
@@ -245,15 +257,15 @@ def _ssst_kernel(
                 one, tl.where(c0 < 2, c0 | ((c0 ^ 1) << 2), (c0 ^ 1) | (c0 << 2)), 0
             ),
         )
-        pr_t = col0 + tj * 4 + a
+        pr_t = col0 + axis[None, :] * 4 + a
         mt = pr_t < rows_t
-        qrow_t = pr_t[:, None]
-        qcol_t = (pid_r * 8 + ti)[None, :]
+        qrow_t = pr_t
+        qcol_t = pid_r * PATCH + axis[:, None]
         tl.store(qbuf_t_ptr + qrow_t * qbt_stride + qcol_t, qvt.to(tl.int16), mask=mt)
         for s in tl.static_range(2):
-            pc_t = pid_r * 16 + ti * 2 + s
+            pc_t = pid_r * (2 * PATCH) + axis[:, None] * 2 + s
             m2 = mt & (pc_t < width_t)
-            offs = packed_t_ptr + pr_t[:, None] * width_t + pc_t[None, :]
+            offs = packed_t_ptr + pr_t * width_t + pc_t
             val = u0 if s == 0 else u1
             tl.store(offs, val.to(tyt), mask=m2)
 
@@ -262,19 +274,12 @@ def _ssst_kernel(
     vals16 = tl.sum(S * (1 << lane_), 0)
     lo = (vals16 & 0xFF).to(tl.uint8)
     hi = ((vals16 >> 8) & 0xFF).to(tl.uint8)
-    t1 = tl.arange(0, 8)
-    q8 = (t1[:, None] % 2) * 2 + (t1[None, :] % 2)  # (8,8) quadrant id
-    ii = pid_r * 4 + t1 // 2
-    jj = pid_c * 4 + t1 // 2
-    zero_u = tl.zeros((8, 8), tl.uint8)
-    for s in tl.static_range(8):
-        is_lo = s == 2 * q8
-        is_hi = s == 2 * q8 + 1
-        val = tl.where(is_lo, lo, tl.where(is_hi, hi, zero_u))
-        offs = masks_ptr + ii[:, None] * sm0 + jj[None, :] * sm1 + s
-        # Only the element whose quadrant owns slot s may write; unmasked
-        # zero stores from the other 3 lanes sharing (ii,jj) would race.
-        tl.store(offs, val, mask=is_lo | is_hi)
+    tile_r = pid_r * PATCH + axis[:, None]
+    tile_c = pid_c * PATCH + axis[None, :]
+    q8 = (tile_r % 2) * 2 + tile_c % 2
+    offs = masks_ptr + (tile_r // 2) * sm0 + (tile_c // 2) * sm1 + 2 * q8
+    tl.store(offs, lo)
+    tl.store(offs + 1, hi)
 
 
 @triton.jit

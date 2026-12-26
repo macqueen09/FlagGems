@@ -359,8 +359,9 @@ def _cdist_backward(grad, x1, x2, p, cdist):
     else:
         grad_x1_fp32 = grad_x1
 
-    BLOCK_N2 = 64
-    BLOCK_DIM = 64
+    # Avoid a full 64 x 64 reduction for short point or feature axes.
+    BLOCK_N2 = min(64, triton.next_power_of_2(max(1, n2)))
+    BLOCK_DIM = min(64, triton.next_power_of_2(max(1, dim)))
 
     grid = (
         batch_size,

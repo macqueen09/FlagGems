@@ -62,6 +62,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.libentry import backend_launch_active
 
 from .. import native_runtime
 
@@ -387,7 +388,7 @@ def run(self):
     n = self.numel()
     if not n:
         return _empty_like(self)
-    if not self.is_contiguous():
+    if not self.is_contiguous() or backend_launch_active():
         out = torch.empty(self.shape, dtype=dtype, device=self.device)
         _fix_strided[((n + 255) // 256,)](
             self,

@@ -326,6 +326,15 @@ def _compile_entry(kernel, grid, key, device, args, kwargs):
 
 
 def _fast_launch(kernel, grid, key_extra, device, *args, **kwargs):
+    from flag_gems.utils.libentry import backend_launch_active
+
+    if backend_launch_active():
+        saved = _pop_all_blocks_parallel()
+        try:
+            with torch_device_fn.device(device):
+                return kernel[grid](*args, **kwargs)
+        finally:
+            _restore_all_blocks_parallel(saved)
     # The cache key and the launch stream are both tied to the input's device:
     # a compiled function handle is only valid on the device it was loaded on,
     # and the launch must go to that device's current stream. The runtime
@@ -738,7 +747,9 @@ def _try_graph(self, noise, lower, upper, training, generator, out):
     # while an out-of-place replay must additionally clone the static output
     # buffer (~50 us), which is slower than launching the kernel directly
     # into a fresh output tensor.
-    if out is None:
+    from flag_gems.utils.libentry import backend_launch_active
+
+    if out is None or backend_launch_active():
         return None
     limit = _GRAPH_MAX_NUMEL if training else _GRAPH_MAX_NUMEL_EVAL
     if self.numel() > limit:

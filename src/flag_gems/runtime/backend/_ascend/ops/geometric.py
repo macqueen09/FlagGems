@@ -99,7 +99,11 @@ def _fill(self, p, generator):
             generator = torch_device_fn.default_generators[
                 torch_device_fn.current_device()
             ]
-        if generator.device != self.device:
+        # An NPU generator can report an unindexed device for the current card.
+        device = generator.device
+        if device.type != self.device.type or (
+            device.index is not None and device.index != self.device.index
+        ):
             raise RuntimeError("Expected a generator on the same device as self")
         seed = generator.initial_seed()
         offset = generator.get_offset()

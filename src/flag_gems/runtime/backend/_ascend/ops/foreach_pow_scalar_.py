@@ -152,8 +152,8 @@ def _pow_strided(
     strd = (t0, t1, t2, t3, t4, t5, t6, t7)
     idx = offs
     addr = tl.zeros((BLOCK,), tl.int32)
-    for i in tl.static_range(0, NDIM):
-        j = NDIM - 1 - i
+    # Keep the tuple index constexpr on the Ascend 3.5 frontend.
+    for j in tl.static_range(NDIM - 1, -1, -1):
         addr += (idx % shp[j]) * strd[j]
         idx = idx // shp[j]
     x = tl.load(p + addr, mask=mask, other=1.0)

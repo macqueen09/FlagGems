@@ -143,7 +143,7 @@ def _lae_strided_kernel(
         off_o = tl.zeros([BLOCK], dtype=tl.int32)
         rest = idx
         for i in tl.static_range(NDIM):
-            k: tl.constexpr = NDIM - 1 - i
+            k = NDIM - 1 - i
             d = tl.load(meta_ptr + k)
             c = rest % d
             rest = rest // d
