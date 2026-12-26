@@ -78,7 +78,10 @@ def _push(
     row = tl.program_id(0)
     lane = tl.arange(0, B)
     ptr = row * N + lane
-    initial = tle.dsa.load(src + ptr, lane < N, 0)
+    # The loop yields a computed tensor in the default memory space. Pinning
+    # its initial value to UB makes scf.for bufferization inconsistent on
+    # CANN 9. Keep the masked TLE writeback after the recurrence.
+    initial = tl.load(src + ptr, lane < N, 0)
     if initial.dtype == tl.float16 or initial.dtype == tl.bfloat16:
         value = initial.to(tl.float32)
     else:
