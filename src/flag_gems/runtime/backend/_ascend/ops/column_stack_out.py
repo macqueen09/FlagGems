@@ -52,6 +52,8 @@ import triton.language as tl
 from triton import knobs as _knobs
 from triton.runtime import driver as _tdriver
 
+from flag_gems.utils.libentry import backend_launch_active
+
 logger = logging.getLogger(__name__)
 
 # Pointer element type used for dtypes Triton cannot compute on; every mapping
@@ -392,7 +394,13 @@ def _build(tensors, out):
         OD=od_tl,
         BR=br,
     )
-    if reusable and grid[0] and rows and out.is_contiguous():
+    if (
+        reusable
+        and grid[0]
+        and rows
+        and out.is_contiguous()
+        and not backend_launch_active()
+    ):
         try:
             dev = _tdriver.active.get_current_device()
             launch = _make_launch(kernel, grid, dev)
@@ -485,7 +493,7 @@ def column_stack_out(tensors, out=None, **kwargs):
     elif not isinstance(tensors, (list, tuple)):
         tensors = list(tensors)
 
-    plan = _LAST
+    plan = None if backend_launch_active() else _LAST
     if plan is not None and len(tensors) == plan[0] and (plan[8] or _INT_PTRS):
         n, sig, od, oshape, odev, args, launch, ptrs, int_mode = plan
         if out.dtype is od and out.shape == oshape and out.device == odev:

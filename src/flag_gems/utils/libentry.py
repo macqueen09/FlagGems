@@ -1702,7 +1702,19 @@ def libtuner(
     return decorator
 
 
+def backend_launch_active():
+    """Custom launchers own their handles and rebind on each invocation.
+
+    Operator-local C function and graph caches must not bypass a scoped
+    backend. The default dispatcher keeps its original fast paths.
+    """
+    token = LibEntry.backend_cache_token
+    return token is not None and token() != "off"
+
+
 class LibEntry(triton.KernelInterface):
+    backend_cache_token = None
+
     def __init__(
         self,
         fn,
@@ -1934,7 +1946,11 @@ class LibEntry(triton.KernelInterface):
             for name, value in kwargs.items()
             if name not in kernel_params and name != "grid" and name != "warmup"
         ]
+        # Cold and cached binding must agree when a scoped backend changes.
+        token = type(self).backend_cache_token
         options.sort()
+        if token is not None:
+            options.append((None, token()))
         return tuple(options)
 
     def _first_run(self, *args, **kwargs):

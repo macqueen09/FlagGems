@@ -267,7 +267,9 @@ def _argsort_normal_narrow_sort(
     DESC: tl.constexpr,
     WARPS: tl.constexpr,
 ):
-    tl.static_assert(256 < N and N <= BLOCK and (BLOCK <= 4096))
+    # The dispatcher chooses this path above 256. Its lane encoding also
+    # works for a single small power-of-two row on the Agent IR path.
+    tl.static_assert(1 <= N and N <= BLOCK and (BLOCK <= 4096))
     tl.static_assert(1 << LOG_BLOCK == BLOCK)
     row = tl.program_id(0)
     lane = tl.arange(0, BLOCK)
@@ -491,7 +493,7 @@ def _ascend_fp32_merge_tiles(
     DESC: tl.constexpr,
     WARPS: tl.constexpr,
 ):
-    tl.static_assert(BLOCK == 1024 and LOG_BLOCK == 10)
+    tl.static_assert(8 <= BLOCK and BLOCK <= 1024 and (1 << LOG_BLOCK) == BLOCK)
     task = tl.program_id(0)
     row = task // TILES
     tile = task - row * TILES
@@ -570,10 +572,10 @@ def _ascend_fp32_partition_batch(
     STEPS,
     LOG_RUN,
 ):
-    tl.static_assert(TILE == 1024)
+    tl.static_assert(8 <= TILE and TILE <= 1024 and (TILE & (TILE - 1)) == 0)
     row = tl.program_id(1)
     tile = tl.program_id(0) * BATCH + tl.arange(0, BATCH)
-    tiles = (N + TILE - 1) >> 10
+    tiles = (N + TILE - 1) // TILE
     valid = tile < tiles
     start = tl.minimum(tile * TILE, N)
     shift = LOG_RUN + 1
@@ -618,7 +620,7 @@ def _ascend_fp32_merge_pass(
     FINAL: tl.constexpr,
     WARPS: tl.constexpr,
 ):
-    tl.static_assert(BLOCK == 1024 and LOG_BLOCK == 10)
+    tl.static_assert(8 <= BLOCK and BLOCK <= 1024 and (1 << LOG_BLOCK) == BLOCK)
     tiles = (N + BLOCK - 1) // BLOCK
     task = tl.program_id(0)
     row = task // tiles
@@ -1039,7 +1041,8 @@ def _argsort_medium_lsd_local(
     DESC: tl.constexpr,
     WARPS: tl.constexpr,
 ):
-    tl.static_assert(256 < N and N <= BLOCK and (BLOCK <= 1024))
+    tl.static_assert(1 <= N and N <= BLOCK and (BLOCK <= 1024))
+    tl.static_assert(1 << LOG_BLOCK == BLOCK)
     row = tl.program_id(0)
     lane = tl.arange(0, BLOCK)
     valid = lane < N
@@ -1686,7 +1689,7 @@ def _argsort_int64_merge_tiles(
     DESC: tl.constexpr,
     WARPS: tl.constexpr,
 ):
-    tl.static_assert(BLOCK == 1024 and LOG_BLOCK == 10)
+    tl.static_assert(8 <= BLOCK and BLOCK <= 1024 and (1 << LOG_BLOCK) == BLOCK)
     tl.static_assert(N <= 262144)
     task = tl.program_id(0)
     row = task // TILES
@@ -1777,10 +1780,10 @@ def _argsort_int64_partition_batch(
     STEPS,
     LOG_RUN,
 ):
-    tl.static_assert(TILE == 1024)
+    tl.static_assert(8 <= TILE and TILE <= 1024 and (TILE & (TILE - 1)) == 0)
     row = tl.program_id(1)
     tile = tl.program_id(0) * BATCH + tl.arange(0, BATCH)
-    tiles = (N + TILE - 1) >> 10
+    tiles = (N + TILE - 1) // TILE
     valid = tile < tiles
     start = tl.minimum(tile * TILE, N)
     shift = LOG_RUN + 1
@@ -1826,7 +1829,7 @@ def _argsort_int64_merge_pass(
     WARPS: tl.constexpr,
     LOG_RUN,
 ):
-    tl.static_assert(BLOCK == 1024 and LOG_BLOCK == 10)
+    tl.static_assert(8 <= BLOCK and BLOCK <= 1024 and (1 << LOG_BLOCK) == BLOCK)
     tiles = (N + BLOCK - 1) // BLOCK
     task = tl.program_id(0)
     row = task // tiles

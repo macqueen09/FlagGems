@@ -13,6 +13,7 @@
 # limitations under the License.
 
 # ruff: noqa: F405
+import os as _os
 import warnings
 
 import torch
@@ -108,6 +109,11 @@ if vendor_name in ("ascend", "metax"):
         gt_scalar_ = _with_gt_autograd(gt_scalar_, scalar=True)
     if vendor_name == "metax" and gt_tensor_ is not _ops.gt_tensor_:
         gt_tensor_ = _with_gt_autograd(gt_tensor_, scalar=False)
+
+if vendor_name == "ascend" and _os.environ.get("FLAGGEMS_TLE_ROUTE", "off") != "off":
+    from flag_gems.runtime.backend._ascend.tle import install as _install_tle
+
+    _install_tle(globals(), _ops)
 
 registrar = GeneralOpRegistrar
 current_work_registrar = None
@@ -1449,7 +1455,11 @@ _FULL_CONFIG = (
             ),
         )
         if bernoulli_.__module__ == "flag_gems.ops.bernoulli_"
-        else (("bernoulli_.float", bernoulli_),)
+        else (
+            (("bernoulli_.float", bernoulli_), ("bernoulli_.Tensor", bernoulli_))
+            if vendor_name == "ascend" and "_install_tle" in globals()
+            else (("bernoulli_.float", bernoulli_),)
+        )
     ),
     ("bilinear", bilinear),
     ("binary_cross_entropy", binary_cross_entropy),
@@ -2138,8 +2148,8 @@ _FULL_CONFIG = (
     (
         "index_backward",
         index_backward,
-        None,
-        (AUTOGRAD_DISPATCH_KEY, torch.library.fallthrough_kernel),
+        lambda: torch_has_aten_overload("index_backward", "default"),
+        ((AUTOGRAD_BACKEND_DISPATCH_KEY, torch.library.fallthrough_kernel),),
     ),
     (
         "index_copy",
@@ -3704,6 +3714,38 @@ if vendor_name == "kunlunxin":
         ("round.decimals_out", round_out),
         ("round_.decimals", round_),
     )
+
+if vendor_name == "ascend" and "_install_tle" in globals():
+    from flag_gems.runtime.backend._ascend.tle.training import (
+        preserve_formula as _preserve_tle_formula,
+    )
+
+    # CompositeImplicitAutograd can decompose these before dispatch to
+    # PrivateUse1. argsort and bitwise OR are integral. TBC preserves
+    # higher derivatives through ATen's convolution_backward formula.
+    # Depthwise convolution, weight norm and diagflat supply their own nodes.
+    _FULL_CONFIG = tuple(
+        (
+            (name, fn, None, (AUTOGRAD_BACKEND_DISPATCH_KEY,))
+            if name
+            in (
+                "argsort",
+                "__ior__.Scalar",
+                "__ior__.Tensor",
+                "conv_tbc_backward",
+                "_weight_norm",
+                "diagflat",
+                "conv_depthwise3d",
+                "_conv_depthwise2d",
+            )
+            else _preserve_tle_formula(
+                (name, fn, *opts),
+                AUTOGRAD_BACKEND_DISPATCH_KEY,
+                torch.library.fallthrough_kernel,
+            )
+        )
+        for name, fn, *opts in _FULL_CONFIG
+    ) + (("einsum", einsum, lambda: torch_has_aten_overload("einsum", "default")),)
 
 # Cache mapping from function name -> list of _FULL_CONFIG entries for quick lookup
 FULL_CONFIG_BY_FUNC = {}

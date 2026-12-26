@@ -49,6 +49,7 @@ from flag_gems.utils.foreach import (
     check_tensor_list,
     tl_dtype,
 )
+from flag_gems.utils.libentry import backend_launch_active
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +161,9 @@ def _launch(
     mismatch.  ``args`` must be the full signature in order -- a replay hands
     them to the compiled kernel's launcher unchanged.
     """
+    if backend_launch_active():
+        kernel[grid](*args)
+        return
     dev_index = device.index
     key = (
         kernel,

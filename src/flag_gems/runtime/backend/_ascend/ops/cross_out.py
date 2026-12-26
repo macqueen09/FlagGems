@@ -163,13 +163,16 @@ def _current_stream(device):
 
 def _launch_flat(a, b, out, n, pa, pb, po):
     key = (a.device.index, a.dtype, b.dtype, n)
-    entry = _PLANS.get(key)
+    from flag_gems.utils.libentry import backend_launch_active
+
+    backend = backend_launch_active()
+    entry = None if backend else _PLANS.get(key)
     if entry is None:
         block = _pick_block(n, out.element_size())
         step = block // 3 * 3
         grid = (n + step - 1) // step
         launch = None
-        if not (pa | pb | po) & 15:
+        if not backend and not (pa | pb | po) & 15:
             try:
                 compiled = _cross_flat_kernel.warmup(
                     a, b, out, n, BLOCK=block, STEP=step, grid=(1,)
@@ -190,7 +193,8 @@ def _launch_flat(a, b, out, n, pa, pb, po):
             except Exception:
                 pass
         entry = (grid, block, step, launch)
-        _PLANS[key] = entry
+        if not backend:
+            _PLANS[key] = entry
     launch = entry[3]
     if launch and (not (pa | pb | po) & 15):
         launch[0](

@@ -1059,6 +1059,7 @@ def _matrix_rank_gram_kernel(
     PN: tl.constexpr,
     TALL: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    TILE: tl.constexpr = 64,
 ):
     """G[b] = A[b]^T A[b] (tall) or A[b] A[b]^T (wide) on the Cube.
 
@@ -1075,9 +1076,9 @@ def _matrix_rank_gram_kernel(
     """
     batch = tl.program_id(0)
     a_base = A + batch * PM * PN
-    rows = tl.arange(0, 64)
-    cols = tl.arange(0, 64)
-    g = tl.zeros((64, 64), dtype=tl.float32)
+    rows = tl.arange(0, TILE)
+    cols = tl.arange(0, TILE)
+    g = tl.zeros((TILE, TILE), dtype=tl.float32)
     if TALL:
         for m0 in tl.static_range(0, PM, BLOCK_M):
             mr = m0 + tl.arange(0, BLOCK_M)
@@ -1088,7 +1089,7 @@ def _matrix_rank_gram_kernel(
             mc = n0 + tl.arange(0, BLOCK_M)
             at = tl.load(a_base + rows[:, None] * PN + mc[None, :])
             g = g + tl.dot(at, tl.trans(at), input_precision="ieee")
-    tl.store(G + batch * 64 * 64 + rows[:, None] * 64 + cols[None, :], g)
+    tl.store(G + batch * TILE * TILE + rows[:, None] * TILE + cols[None, :], g)
 
 
 @libentry()
@@ -1982,7 +1983,9 @@ def _mr_rrqr_panel_kernel(
     K,
     RS,
     WPITCH,
+    TILE: tl.constexpr = 64,
 ):
+    # TILE also determines the padded column pitch in T and SCR.
     # GM-tile panel factorization for ROWS > 256 (the panel does not fit in
     # register tiles there). No pivoting -- selection/per-step pivoting cost
     # ~55% of the panel time and the test spectra have clear gaps (the k<=64
@@ -1991,20 +1994,20 @@ def _mr_rrqr_panel_kernel(
     pid = tl.program_id(0)
     wbase = W + pid * WPITCH
     vbase = V + pid * WPITCH
-    lc = tl.arange(0, 64)
-    lr = tl.arange(0, 64)
-    RB = RS // 64
+    lc = tl.arange(0, TILE)
+    lr = tl.arange(0, TILE)
+    RB = RS // TILE
 
-    piv_acc = tl.zeros((64,), dtype=tl.float32)
-    tau_acc = tl.zeros((64,), dtype=tl.float32)
+    piv_acc = tl.zeros((TILE,), dtype=tl.float32)
+    tau_acc = tl.zeros((TILE,), dtype=tl.float32)
     for jj in tl.range(0, B):
         j = J0 + jj
         # Householder reflector from column j (rows >= j): row-blocked
         # reductions, then the V column store by row block.
         ssq = tl.zeros((), dtype=tl.float32)
         x0 = tl.zeros((), dtype=tl.float32)
-        for rb in tl.range(j // 64, RB):
-            r0 = rb * 64
+        for rb in tl.range(j // TILE, RB):
+            r0 = rb * TILE
             ch = tl.load(wbase + j * RS + r0 + lr)
             ch = ch * ((r0 + lr) >= j).to(tl.float32)
             ssq += tl.sum(ch * ch, axis=0)
@@ -2016,8 +2019,8 @@ def _mr_rrqr_panel_kernel(
         alpha = tl.where(x0 >= 0.0, -sigma, sigma)
         vnorm2 = 2.0 * sigma * (sigma + tl.abs(x0))
         tau = tl.where(vnorm2 > 0.0, 2.0 / vnorm2, 0.0)
-        for rb in tl.range(j // 64, RB):
-            r0 = rb * 64
+        for rb in tl.range(j // TILE, RB):
+            r0 = rb * TILE
             ch = tl.load(wbase + j * RS + r0 + lr)
             ch = ch * ((r0 + lr) >= j).to(tl.float32)
             v2c = tl.where((r0 + lr > j - 1) & (r0 + lr < j + 1), x0 - alpha, ch)
@@ -2030,17 +2033,21 @@ def _mr_rrqr_panel_kernel(
         # on the last step the column mask is all-false so w == 0 and the
         # store writes back identical values.
         colmask = ((lc > jj) & (J0 + lc < K)).to(tl.float32)
-        wacc = tl.zeros((64,), dtype=tl.float32)
-        for rb in tl.range(j // 64, RB):
-            tile = tl.load(wbase + (J0 + lc)[:, None] * RS + (rb * 64 + lr)[None, :])
-            v2p = tl.load(vbase + j * RS + rb * 64 + lr)
+        if TILE != 64:
+            # Short panels may have trailing columns within this tile.
+            # They are handled by the separate compact-WY update.
+            colmask = colmask * (lc < B).to(tl.float32)
+        wacc = tl.zeros((TILE,), dtype=tl.float32)
+        for rb in tl.range(j // TILE, RB):
+            tile = tl.load(wbase + (J0 + lc)[:, None] * RS + (rb * TILE + lr)[None, :])
+            v2p = tl.load(vbase + j * RS + rb * TILE + lr)
             wacc += tl.sum(tile * v2p[None, :], axis=1)
         w = tau * wacc * colmask
-        for rb in tl.range(j // 64, RB):
-            tile = tl.load(wbase + (J0 + lc)[:, None] * RS + (rb * 64 + lr)[None, :])
-            v2p = tl.load(vbase + j * RS + rb * 64 + lr)
-            tile = tile - tl.reshape(w, (64, 1)) * tl.reshape(v2p, (1, 64))
-            tl.store(wbase + (J0 + lc)[:, None] * RS + (rb * 64 + lr)[None, :], tile)
+        for rb in tl.range(j // TILE, RB):
+            tile = tl.load(wbase + (J0 + lc)[:, None] * RS + (rb * TILE + lr)[None, :])
+            v2p = tl.load(vbase + j * RS + rb * TILE + lr)
+            tile = tile - tl.reshape(w, (TILE, 1)) * tl.reshape(v2p, (1, TILE))
+            tl.store(wbase + (J0 + lc)[:, None] * RS + (rb * TILE + lr)[None, :], tile)
         tl.debug_barrier()
     # this panel's R rows (i in [J0, J0+B), i <= col) back to W: the panel
     # columns above the diagonal were left in place by the row-masked apply
@@ -2061,10 +2068,11 @@ def _mr_rrqr_panel_reg_kernel(
     K,
     RS,
     WPITCH,
-    NB: tl.constexpr,  # number of 64-row register tiles (1, 2 or 4)
+    NB: tl.constexpr,  # register tiles (1, 2 or 4)
+    TILE: tl.constexpr = 64,
 ):
     # Register-resident panel factorization supporting RS <= 256 (NB <= 4).
-    # The panel lives in NB static (64, 64) register tiles, so a Householder
+    # The panel lives in NB static (TILE, TILE) register tiles, so a Householder
     # step is a handful of fused tile ops (~9-20us/step vs ~50-100us for the
     # GM-tile panel above). CANN 9.1.1 cannot allocate the NB=2/NB=4
     # specializations, so current launchers use this kernel only for rows <= 64
@@ -2078,8 +2086,8 @@ def _mr_rrqr_panel_reg_kernel(
     pid = tl.program_id(0)
     wbase = W + pid * WPITCH
     vbase = V + pid * WPITCH
-    lc = tl.arange(0, 64)
-    rr = tl.arange(0, 64)
+    lc = tl.arange(0, TILE)
+    rr = tl.arange(0, TILE)
     pm = lc < B  # lc < B implies J0 + lc < K (B = min(64, K - J0)); a
     # runtime-K term in the load mask trips the backend's buffer analysis
     # (ub overflow), so it must not appear in any mask
@@ -2091,24 +2099,24 @@ def _mr_rrqr_panel_reg_kernel(
     )
     if NB > 1:
         g1 = tl.load(
-            wbase + (J0 + lc)[None, :] * RS + (64 + rr)[:, None],
-            mask=pm[None, :] & ((64 + rr) < RS)[:, None],
+            wbase + (J0 + lc)[None, :] * RS + (TILE + rr)[:, None],
+            mask=pm[None, :] & ((TILE + rr) < RS)[:, None],
             other=0.0,
         )
     if NB > 2:
         g2 = tl.load(
-            wbase + (J0 + lc)[None, :] * RS + (128 + rr)[:, None],
-            mask=pm[None, :] & ((128 + rr) < RS)[:, None],
+            wbase + (J0 + lc)[None, :] * RS + (2 * TILE + rr)[:, None],
+            mask=pm[None, :] & ((2 * TILE + rr) < RS)[:, None],
             other=0.0,
         )
         g3 = tl.load(
-            wbase + (J0 + lc)[None, :] * RS + (192 + rr)[:, None],
-            mask=pm[None, :] & ((192 + rr) < RS)[:, None],
+            wbase + (J0 + lc)[None, :] * RS + (3 * TILE + rr)[:, None],
+            mask=pm[None, :] & ((3 * TILE + rr) < RS)[:, None],
             other=0.0,
         )
 
-    piv_acc = tl.zeros((64,), dtype=tl.float32)
-    tau_acc = tl.zeros((64,), dtype=tl.float32)
+    piv_acc = tl.zeros((TILE,), dtype=tl.float32)
+    tau_acc = tl.zeros((TILE,), dtype=tl.float32)
     for jj in tl.range(0, B):
         j = J0 + jj
         cj = ((lc > jj - 1) & (lc < jj + 1)).to(tl.float32)
@@ -2117,17 +2125,21 @@ def _mr_rrqr_panel_reg_kernel(
         x0 = tl.sum(e0 * rj, axis=0)
         ssq = tl.sum(e0 * e0, axis=0)
         if NB > 1:
-            rj1 = (((64 + rr) > j - 1) & ((64 + rr) < j + 1)).to(tl.float32)
-            e1 = tl.sum(g1 * cj[None, :], axis=1) * ((64 + rr) >= j).to(tl.float32)
+            rj1 = (((TILE + rr) > j - 1) & ((TILE + rr) < j + 1)).to(tl.float32)
+            e1 = tl.sum(g1 * cj[None, :], axis=1) * ((TILE + rr) >= j).to(tl.float32)
             x0 += tl.sum(e1 * rj1, axis=0)
             ssq += tl.sum(e1 * e1, axis=0)
         if NB > 2:
-            rj2 = (((128 + rr) > j - 1) & ((128 + rr) < j + 1)).to(tl.float32)
-            e2 = tl.sum(g2 * cj[None, :], axis=1) * ((128 + rr) >= j).to(tl.float32)
+            rj2 = (((2 * TILE + rr) > j - 1) & ((2 * TILE + rr) < j + 1)).to(tl.float32)
+            e2 = tl.sum(g2 * cj[None, :], axis=1) * ((2 * TILE + rr) >= j).to(
+                tl.float32
+            )
             x0 += tl.sum(e2 * rj2, axis=0)
             ssq += tl.sum(e2 * e2, axis=0)
-            rj3 = (((192 + rr) > j - 1) & ((192 + rr) < j + 1)).to(tl.float32)
-            e3 = tl.sum(g3 * cj[None, :], axis=1) * ((192 + rr) >= j).to(tl.float32)
+            rj3 = (((3 * TILE + rr) > j - 1) & ((3 * TILE + rr) < j + 1)).to(tl.float32)
+            e3 = tl.sum(g3 * cj[None, :], axis=1) * ((3 * TILE + rr) >= j).to(
+                tl.float32
+            )
             x0 += tl.sum(e3 * rj3, axis=0)
             ssq += tl.sum(e3 * e3, axis=0)
         sigma = tl.sqrt(ssq)
@@ -2139,22 +2151,22 @@ def _mr_rrqr_panel_reg_kernel(
         w = tau * tl.sum(tl.trans(g0) * v0[None, :], axis=1)
         if NB > 1:
             v1 = tl.where(rj1 > 0.5, x0 - alpha, e1)
-            tl.store(vbase + j * RS + 64 + rr, v1)
+            tl.store(vbase + j * RS + TILE + rr, v1)
             w = w + tau * tl.sum(tl.trans(g1) * v1[None, :], axis=1)
         if NB > 2:
             v2 = tl.where(rj2 > 0.5, x0 - alpha, e2)
-            tl.store(vbase + j * RS + 128 + rr, v2)
+            tl.store(vbase + j * RS + 2 * TILE + rr, v2)
             w = w + tau * tl.sum(tl.trans(g2) * v2[None, :], axis=1)
             v3 = tl.where(rj3 > 0.5, x0 - alpha, e3)
-            tl.store(vbase + j * RS + 192 + rr, v3)
+            tl.store(vbase + j * RS + 3 * TILE + rr, v3)
             w = w + tau * tl.sum(tl.trans(g3) * v3[None, :], axis=1)
         w = w * (lc > jj).to(tl.float32)
-        g0 = g0 - tl.reshape(v0, (64, 1)) * tl.reshape(w, (1, 64))
+        g0 = g0 - tl.reshape(v0, (TILE, 1)) * tl.reshape(w, (1, TILE))
         if NB > 1:
-            g1 = g1 - tl.reshape(v1, (64, 1)) * tl.reshape(w, (1, 64))
+            g1 = g1 - tl.reshape(v1, (TILE, 1)) * tl.reshape(w, (1, TILE))
         if NB > 2:
-            g2 = g2 - tl.reshape(v2, (64, 1)) * tl.reshape(w, (1, 64))
-            g3 = g3 - tl.reshape(v3, (64, 1)) * tl.reshape(w, (1, 64))
+            g2 = g2 - tl.reshape(v2, (TILE, 1)) * tl.reshape(w, (1, TILE))
+            g3 = g3 - tl.reshape(v3, (TILE, 1)) * tl.reshape(w, (1, TILE))
         piv_acc = piv_acc + alpha * cj
         tau_acc = tau_acc + tau * cj
     # R rows of this panel (i in [J0, J0+B), i <= col) back to W, per tile
@@ -2165,7 +2177,7 @@ def _mr_rrqr_panel_reg_kernel(
     )
     tl.store(wbase + (J0 + lc)[None, :] * RS + rr[:, None], g0, mask=m0)
     if NB > 1:
-        r1 = 64 + rr
+        r1 = TILE + rr
         m1 = (
             ((r1 >= J0) & (r1 < J0 + B))[:, None]
             & (r1[:, None] <= (J0 + lc)[None, :])
@@ -2173,14 +2185,14 @@ def _mr_rrqr_panel_reg_kernel(
         )
         tl.store(wbase + (J0 + lc)[None, :] * RS + r1[:, None], g1, mask=m1)
     if NB > 2:
-        r2 = 128 + rr
+        r2 = 2 * TILE + rr
         m2 = (
             ((r2 >= J0) & (r2 < J0 + B))[:, None]
             & (r2[:, None] <= (J0 + lc)[None, :])
             & pm[None, :]
         )
         tl.store(wbase + (J0 + lc)[None, :] * RS + r2[:, None], g2, mask=m2)
-        r3 = 192 + rr
+        r3 = 3 * TILE + rr
         m3 = (
             ((r3 >= J0) & (r3 < J0 + B))[:, None]
             & (r3[:, None] <= (J0 + lc)[None, :])
@@ -2201,33 +2213,35 @@ def _mr_rrqr_vtv_kernel(
     K,
     RS,
     WPITCH,
+    TILE: tl.constexpr = 64,
 ):
+    # TILE also determines the padded column pitch in T and SCR.
     pid = tl.program_id(0)
     vbase = V + pid * WPITCH
-    lc = tl.arange(0, 64)
-    lr = tl.arange(0, 64)
-    RB = RS // 64
-    g = tl.zeros((64, 64), dtype=tl.float32)
+    lc = tl.arange(0, TILE)
+    lr = tl.arange(0, TILE)
+    RB = RS // TILE
+    g = tl.zeros((TILE, TILE), dtype=tl.float32)
     # loop from row block 0: a dynamic START (J0 // 64) crashes bishengir in
     # this kernel; rows < J0 of the reflectors are zero, so they contribute
     # nothing to G.
     for rb in tl.range(0, RB):
-        vt = tl.load(vbase + (J0 + lc)[:, None] * RS + (rb * 64 + lr)[None, :])
+        vt = tl.load(vbase + (J0 + lc)[:, None] * RS + (rb * TILE + lr)[None, :])
         g = g + tl.dot(vt, tl.trans(vt), input_precision="ieee")
     ta = tl.load(TAU + pid * K + J0 + lc, mask=lc < B, other=0.0)
-    tt = tl.zeros((64, 64), dtype=tl.float32)
+    tt = tl.zeros((TILE, TILE), dtype=tl.float32)
     for t in tl.range(0, B):
         cmask = ((lc > t - 1) & (lc < t + 1)).to(tl.float32)
-        gcol = tl.sum(g * tl.reshape(cmask, (1, 64)), axis=1)  # G[:, t]
+        gcol = tl.sum(g * tl.reshape(cmask, (1, TILE)), axis=1)  # G[:, t]
         ta_t = tl.sum(ta * cmask, axis=0)
-        mv = tl.sum(tt * tl.reshape(gcol, (1, 64)), axis=1)  # T[:, :t] @ G[:t, t]
+        mv = tl.sum(tt * tl.reshape(gcol, (1, TILE)), axis=1)  # T[:, :t] @ G[:t, t]
         tcol = -ta_t * mv
         tcol = tl.where((lc > t - 1) & (lc < t + 1), ta_t, tcol)
         # column t of tt is still zero at step t, so a pure accumulate of the
         # outer product tcol x cmask writes it (the multiply-and-add form
         # tt*(1-cm)+tcol@cm miscompiles at higher trip counts; verified).
-        tt = tt + tl.reshape(tcol, (64, 1)) * tl.reshape(cmask, (1, 64))
-    tl.store(T + pid * 4096 + lc[:, None] * 64 + lr[None, :], tt)
+        tt = tt + tl.reshape(tcol, (TILE, 1)) * tl.reshape(cmask, (1, TILE))
+    tl.store(T + pid * (TILE * TILE) + lc[:, None] * TILE + lr[None, :], tt)
 
 
 @triton.jit
@@ -2243,43 +2257,48 @@ def _mr_rrqr_update_kernel(
     RS,
     WPITCH,
     SCPITCH,
+    TILE: tl.constexpr = 64,
 ):
+    # TILE also determines the padded column pitch in T and SCR.
     pid = tl.program_id(0)
     tile_id = tl.program_id(1)
-    c0 = J0 + B + tile_id * 64
+    c0 = J0 + B + tile_id * TILE
     wbase = W + pid * WPITCH
     vbase = V + pid * WPITCH
-    lc = tl.arange(0, 64)
-    lr = tl.arange(0, 64)
-    RB = RS // 64
-    s = tl.zeros((64, 64), dtype=tl.float32)
+    lc = tl.arange(0, TILE)
+    lr = tl.arange(0, TILE)
+    RB = RS // TILE
+    s = tl.zeros((TILE, TILE), dtype=tl.float32)
     # loops run from row block 0 (dynamic starts crash bishengir here); the
     # reflector rows < J0 are zero, so S and the update are unaffected, and
     # rows < J0 of the trailing columns are rewritten with identical values.
     for rb in tl.range(0, RB):
-        vt = tl.load(vbase + (J0 + lc)[:, None] * RS + (rb * 64 + lr)[None, :])
-        wt = tl.load(wbase + (c0 + lc)[:, None] * RS + (rb * 64 + lr)[None, :])
+        vt = tl.load(vbase + (J0 + lc)[:, None] * RS + (rb * TILE + lr)[None, :])
+        wt = tl.load(wbase + (c0 + lc)[:, None] * RS + (rb * TILE + lr)[None, :])
         s = s + tl.dot(vt, tl.trans(wt), input_precision="ieee")
-    scr = SCR + pid * SCPITCH + tile_id * 4096
-    tl.store(scr + lc[:, None] * 64 + lr[None, :], s)
+    scr = SCR + pid * SCPITCH + tile_id * (TILE * TILE)
+    tl.store(scr + lc[:, None] * TILE + lr[None, :], s)
     tl.debug_barrier()
-    s2 = tl.load(scr + lc[:, None] * 64 + lr[None, :])
-    tt = tl.load(T + pid * 4096 + lc[:, None] * 64 + lr[None, :])
+    s2 = tl.load(scr + lc[:, None] * TILE + lr[None, :])
+    tt = tl.load(T + pid * (TILE * TILE) + lc[:, None] * TILE + lr[None, :])
     ts = tl.dot(tl.trans(tt), s2, input_precision="ieee")
-    tl.store(scr + lc[:, None] * 64 + lr[None, :], ts)
+    tl.store(scr + lc[:, None] * TILE + lr[None, :], ts)
     tl.debug_barrier()
-    ts2 = tl.load(scr + lc[:, None] * 64 + lr[None, :])
-    dacc = tl.zeros((64,), dtype=tl.float32)
+    ts2 = tl.load(scr + lc[:, None] * TILE + lr[None, :])
+    dacc = tl.zeros((TILE,), dtype=tl.float32)
     for rb in tl.range(0, RB):
-        vt = tl.load(vbase + (J0 + lc)[:, None] * RS + (rb * 64 + lr)[None, :])
+        vt = tl.load(vbase + (J0 + lc)[:, None] * RS + (rb * TILE + lr)[None, :])
         upd = tl.dot(tl.trans(vt), ts2, input_precision="ieee")
-        wt = tl.load(wbase + (c0 + lc)[:, None] * RS + (rb * 64 + lr)[None, :])
+        wt = tl.load(wbase + (c0 + lc)[:, None] * RS + (rb * TILE + lr)[None, :])
         wt = wt - tl.trans(upd)
-        tl.store(wbase + (c0 + lc)[:, None] * RS + (rb * 64 + lr)[None, :], wt)
+        tl.store(wbase + (c0 + lc)[:, None] * RS + (rb * TILE + lr)[None, :], wt)
         # column-norm downdate with this panel's R rows: J0 is a multiple of
         # 64, so the R-row band is exactly the first row block of the loop.
-        band = ((rb * 64 > J0 - 1) & (rb * 64 < J0 + 1)).to(tl.float32)
-        dacc += tl.sum(wt * wt, axis=1) * band
+        band = ((rb * TILE > J0 - 1) & (rb * TILE < J0 + 1)).to(tl.float32)
+        squared = wt * wt
+        if TILE != 64:
+            squared = squared * (lr[None, :] < B).to(tl.float32)
+        dacc += tl.sum(squared, axis=1) * band
     # nrm2[trailing] -= ||R rows of this panel||^2 (consumed by the next
     # panel's selection; kernel boundary serializes).
     nrm = tl.load(NRM2 + pid * K + c0 + lc, mask=(c0 + lc) < K, other=0.0)
@@ -2301,11 +2320,12 @@ def _mr_rrqr_count_kernel(
     WPITCH,
     BLOCK_K: tl.constexpr,
     ITER: tl.constexpr,
+    TILE: tl.constexpr = 64,
 ):
     pid = tl.program_id(0)
     kk = tl.arange(0, BLOCK_K)
-    lc = tl.arange(0, 64)
-    lr = tl.arange(0, 64)
+    lc = tl.arange(0, TILE)
+    lr = tl.arange(0, TILE)
     kmask = kk < K
     wbase = W + pid * WPITCH
     piv = tl.load(PIV + pid * K + kk, mask=kmask, other=0.0)
@@ -2322,7 +2342,7 @@ def _mr_rrqr_count_kernel(
     rank = rank_lo
     if rank_lo != rank_hi:
         # power iteration for sigma_max(R): x <- R^T R x / ||.||
-        KB = (K + 63) // 64
+        KB = (K + TILE - 1) // TILE
         xb = X + pid * BLOCK_K
         yb = Y + pid * BLOCK_K
         tl.store(xb + kk, (1.0 / tl.sqrt(K * 1.0)) * kmask.to(tl.float32))
@@ -2330,24 +2350,28 @@ def _mr_rrqr_count_kernel(
         sig2 = tl.zeros((), dtype=tl.float32)
         for _ in tl.range(0, ITER):
             for ib in tl.range(0, KB):
-                acc = tl.zeros((64,), dtype=tl.float32)
+                acc = tl.zeros((TILE,), dtype=tl.float32)
                 for jb in tl.range(ib, KB):
                     tile = tl.load(
-                        wbase + (jb * 64 + lc)[:, None] * RS + (ib * 64 + lr)[None, :]
+                        wbase
+                        + (jb * TILE + lc)[:, None] * RS
+                        + (ib * TILE + lr)[None, :]
                     )
-                    xj = tl.load(xb + jb * 64 + lc)
+                    xj = tl.load(xb + jb * TILE + lc)
                     acc += tl.sum(tl.trans(tile) * xj[None, :], axis=1)
-                tl.store(yb + ib * 64 + lc, acc)
+                tl.store(yb + ib * TILE + lc, acc)
             tl.debug_barrier()
             for jb in tl.range(0, KB):
-                acc = tl.zeros((64,), dtype=tl.float32)
+                acc = tl.zeros((TILE,), dtype=tl.float32)
                 for ib in tl.range(0, jb + 1):
                     tile = tl.load(
-                        wbase + (jb * 64 + lc)[:, None] * RS + (ib * 64 + lr)[None, :]
+                        wbase
+                        + (jb * TILE + lc)[:, None] * RS
+                        + (ib * TILE + lr)[None, :]
                     )
-                    yi = tl.load(yb + ib * 64 + lc)
+                    yi = tl.load(yb + ib * TILE + lc)
                     acc += tl.sum(tile * yi[None, :], axis=1)
-                tl.store(xb + jb * 64 + lc, acc)
+                tl.store(xb + jb * TILE + lc, acc)
             tl.debug_barrier()
             xv = tl.load(xb + kk, mask=kmask, other=0.0)
             nrm = tl.sqrt(tl.sum(xv * xv, axis=0))
@@ -2371,6 +2395,10 @@ _FAST_LAUNCH_CACHE = {}
 
 
 def _fast_launch(kernel, grid, *args, **kwargs):
+    from flag_gems.utils.libentry import backend_launch_active
+
+    if backend_launch_active():
+        return kernel[grid](*args, **kwargs)
     # Triton <= 3.2 passes only non-constexpr values to CompiledKernel.run,
     # while Triton 3.5 passes every bound kernel argument (including
     # tl.constexpr values).  The Ascend C launcher is generated to match the
@@ -2801,23 +2829,25 @@ def _mr_bidiag_lmat_kernel(W, V, ACC, J, K, RS, WPITCH, APITCH, NRC, RB0):
 
 
 @triton.jit
-def _mr_bidiag_lapply_kernel(W, V, TAU, ACC, J, K, RS, WPITCH, APITCH, NRC, RB0):
+def _mr_bidiag_lapply_kernel(
+    W, V, TAU, ACC, J, K, RS, WPITCH, APITCH, NRC, RB0, TILE: tl.constexpr = 64
+):
     # Row tiles below RB0 are skipped: v is zero there, so the rank-1
     # update would be a no-op (and the load+store is pure waste).
     pid = tl.program_id(0)
     flat = tl.program_id(1)
     ct = flat // NRC
     rc = flat % NRC
-    c0 = J + 1 + ct * 64
-    lc = tl.arange(0, 64)
-    lr = tl.arange(0, 64)
-    r0 = (RB0 + rc) * 64
+    c0 = J + 1 + ct * TILE
+    lc = tl.arange(0, TILE)
+    lr = tl.arange(0, TILE)
+    r0 = (RB0 + rc) * TILE
     wbase = W + pid * WPITCH
     tau = tl.load(TAU + pid * K + J)
     w = tl.load(ACC + pid * APITCH + c0 + lc) * tau
     v2p = tl.load(V + pid * WPITCH + J * RS + r0 + lr)
     tile = tl.load(wbase + (c0 + lc)[:, None] * RS + (r0 + lr)[None, :])
-    tile = tile - tl.reshape(w, (64, 1)) * tl.reshape(v2p, (1, 64))
+    tile = tile - tl.reshape(w, (TILE, 1)) * tl.reshape(v2p, (1, TILE))
     tl.store(wbase + (c0 + lc)[:, None] * RS + (r0 + lr)[None, :], tile)
 
 
@@ -2967,7 +2997,9 @@ def _mr_tridiag_mat_kernel(W, V, ACC, CSCA, J, K, RS, WPITCH, APITCH, NRT):
 
 
 @triton.jit
-def _mr_tridiag_apply_kernel(W, V, TAU, ACC, CSCA, J, K, RS, WPITCH, APITCH, NRT):
+def _mr_tridiag_apply_kernel(
+    W, V, TAU, ACC, CSCA, J, K, RS, WPITCH, APITCH, NRT, TILE: tl.constexpr = 64
+):
     # Trailing symmetric rank-2 update W -= v w^T + w v^T with
     # w = tau*omega - (tau^2/2)(v^T omega) v (LAPACK DSYTD2 form), one
     # program per (col tile, row strip) of the K-trimmed trailing block
@@ -2976,10 +3008,10 @@ def _mr_tridiag_apply_kernel(W, V, TAU, ACC, CSCA, J, K, RS, WPITCH, APITCH, NRT
     flat = tl.program_id(1)
     ct = flat // NRT
     rt = flat % NRT
-    c0 = J + 1 + ct * 64
-    r0 = J + 1 + rt * 64
-    lc = tl.arange(0, 64)
-    lr = tl.arange(0, 64)
+    c0 = J + 1 + ct * TILE
+    r0 = J + 1 + rt * TILE
+    lc = tl.arange(0, TILE)
+    lr = tl.arange(0, TILE)
     wbase = W + pid * WPITCH
     tau = tl.load(TAU + pid * K + J)
     cs = tl.load(CSCA + pid)
@@ -2998,8 +3030,8 @@ def _mr_tridiag_apply_kernel(W, V, TAU, ACC, CSCA, J, K, RS, WPITCH, APITCH, NRT
     w_c = tau * om_c - coef * v_c
     ptrs = wbase + (c0 + lc)[:, None] * RS + (r0 + lr)[None, :]
     tile = tl.load(ptrs)
-    tile = tile - tl.reshape(v_c, (64, 1)) * tl.reshape(w_r, (1, 64))
-    tile = tile - tl.reshape(w_c, (64, 1)) * tl.reshape(v_r, (1, 64))
+    tile = tile - tl.reshape(v_c, (TILE, 1)) * tl.reshape(w_r, (1, TILE))
+    tile = tile - tl.reshape(w_c, (TILE, 1)) * tl.reshape(v_r, (1, TILE))
     tl.store(ptrs, tile)
 
 
@@ -3621,7 +3653,12 @@ def _launch_bidiag_rank(
         saved_all_blocks = os.environ.pop("TRITON_ALL_BLOCKS_PARALLEL", None)
         try:
             with torch_device_fn.device(input.device):
-                if os.environ.get("FLAGGEMS_MR_NO_GRAPH") == "1":
+                from flag_gems.utils.libentry import backend_launch_active
+
+                if (
+                    backend_launch_active()
+                    or os.environ.get("FLAGGEMS_MR_NO_GRAPH") == "1"
+                ):
                     ws = _bidiag_workspace(dev, batch_count, k, rows)
                     _bidiag_run(
                         ws,
@@ -3904,7 +3941,12 @@ def _launch_tridiag_big_rank(
         saved_all_blocks = os.environ.pop("TRITON_ALL_BLOCKS_PARALLEL", None)
         try:
             with torch_device_fn.device(input.device):
-                if os.environ.get("FLAGGEMS_MR_NO_GRAPH") == "1":
+                from flag_gems.utils.libentry import backend_launch_active
+
+                if (
+                    backend_launch_active()
+                    or os.environ.get("FLAGGEMS_MR_NO_GRAPH") == "1"
+                ):
                     ws = _tridiag_workspace(dev, batch_count, k, rows)
                     _tridiag_run(
                         ws,

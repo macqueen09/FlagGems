@@ -124,7 +124,23 @@ def _mode_sorted(X, IX, V, out_indices, M, N, B: tl.constexpr):
 
 @libentry()
 @triton.jit
-def _mode_histogram16(X, H, M: tl.constexpr, N: tl.constexpr, B: tl.constexpr):
+def _mode_histogram16(
+    X,
+    H,
+    M: tl.constexpr,
+    N: tl.constexpr,
+    B: tl.constexpr,
+    STATE=None,
+    BINS: tl.constexpr = 65536,
+):
+    # A full row of int32 counts is larger than an AIV UB. For a
+    # partitioned pass STATE holds the first key, peak count and winner.
+    tl.static_assert(BINS > 0 and 65536 % BINS == 0)
+    if BINS < 65536:
+        tl.static_assert(M == 1)
+        begin = tl.load(STATE)
+    else:
+        begin = 0
     nt = tl.cdiv(N, B)
     per = tl.cdiv(M * nt, tl.num_programs(0))
     c = tl.arange(0, B)
@@ -144,32 +160,57 @@ def _mode_histogram16(X, H, M: tl.constexpr, N: tl.constexpr, B: tl.constexpr):
                 0x7F80 if X.dtype.element_ty == tl.bfloat16 else 0x7C00
             )
             is_nan = magnitude > inf_bits
-            tl.atomic_add(H + row * 65536 + key, 1, (p < N) & ~is_nan, sem="relaxed")
+        mask = p < N
+        if BINS < 65536:
+            key = key - begin
+            mask = mask & (key >= 0) & (key < BINS)
+            key = tl.where(mask, key, 0)
+        if X.dtype.element_ty.is_floating():
+            tl.atomic_add(H + row * BINS + key, 1, mask & ~is_nan, sem="relaxed")
             # NaNs do not form equal-value runs in the sorting implementation.
-            tl.atomic_max(H + row * 65536 + key, 1, (p < N) & is_nan, sem="relaxed")
+            tl.atomic_max(H + row * BINS + key, 1, mask & is_nan, sem="relaxed")
         else:
-            tl.atomic_add(H + row * 65536 + key, 1, p < N, sem="relaxed")
+            tl.atomic_add(H + row * BINS + key, 1, mask, sem="relaxed")
 
 
 @libentry()
 @triton.jit
-def _mode_histogram16_select(H, V, M: tl.constexpr, B: tl.constexpr):
+def _mode_histogram16_select(
+    H, V, M: tl.constexpr, B: tl.constexpr, STATE=None, BINS: tl.constexpr = 65536
+):
+    tl.static_assert(BINS > 0 and 65536 % BINS == 0 and BINS % B == 0)
+    if BINS < 65536:
+        tl.static_assert(M == 1)
     per = tl.cdiv(M, tl.num_programs(0))
     c = tl.arange(0, B)
     for row in range(
         tl.program_id(0) * per, tl.minimum((tl.program_id(0) + 1) * per, M)
     ):
-        best_count = 0
-        best_key = 0
-        for start in range(0, 65536, B):
+        if BINS < 65536:
+            begin = tl.load(STATE)
+            best_count = tl.load(STATE + 1)
+            best_key = tl.load(STATE + 2)
+        else:
+            begin = 0
+            best_count = 0
+            best_key = 0
+        for start in range(0, BINS, B):
             k = start + c
-            count = tl.load(H + row * 65536 + k)
+            count = tl.load(H + row * BINS + k)
+            if BINS < 65536:
+                tl.store(H + k, tl.zeros((B,), dtype=tl.int32))
             most = tl.max(count, 0)
             local = tl.min(tl.where(count == most, c.to(tl.float32), float(B)), 0).to(
                 tl.int32
             )
-            best_key = tl.where(most > best_count, start + local, best_key)
+            best_key = tl.where(most > best_count, begin + start + local, best_key)
             best_count = tl.maximum(best_count, most)
+        if BINS < 65536:
+            # Ascending partitions and a strict comparison preserve the
+            # smallest key on ties, including ties across partitions.
+            tl.store(STATE, begin + BINS)
+            tl.store(STATE + 1, best_count)
+            tl.store(STATE + 2, best_key)
         if V.dtype.element_ty.is_floating():
             bits = tl.where((best_key & 32768) != 0, best_key ^ 32768, ~best_key).to(
                 tl.uint16

@@ -125,6 +125,9 @@ _MAX_BLOCK = 512
 
 @triton.jit
 def transform_exponential_f64(u, inv_lambd, eps_minus):
+    # Triton's uniform helper may return FP32 even with a uint64 counter.
+    # Establish the binary64 word size before the logarithm's bitcast.
+    u = u.to(tl.float64)
     log = tl.where(u >= 1.0 + eps_minus, eps_minus, safe_fast_log_f64(u))
     return -inv_lambd * log
 

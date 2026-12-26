@@ -44,6 +44,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.libentry import backend_launch_active
+
 logger = logging.getLogger(__name__)
 
 _MAXN = 16
@@ -369,7 +371,8 @@ def _launch_flat_group(dtype, n, group):
         # every value the specialization depends on, and any failure falls back
         # to the generic launch.
         key = (dtype, n, tile, even, t.data_ptr() & 15, dev)
-        ent = _FAST_CACHE.get(key)
+        backend = backend_launch_active()
+        ent = None if backend else _FAST_CACHE.get(key)
         if ent is not None:
             try:
                 ent[0](
@@ -392,7 +395,8 @@ def _launch_flat_group(dtype, n, group):
                 _FAST_CACHE.pop(key, None)
         ck = _log2_flat1[(nc,)](t, n, tile, even)
         try:
-            _FAST_CACHE[key] = (ck.foreach_log2_, ck.function, ck.packed_metadata)
+            if not backend:
+                _FAST_CACHE[key] = (ck.foreach_log2_, ck.function, ck.packed_metadata)
         except Exception:
             pass
         return
@@ -413,7 +417,8 @@ def _launch_flat_group(dtype, n, group):
             dev,
             tuple(t.data_ptr() & 15 for t in part),
         )
-        ent = _FAST_CACHE.get(key)
+        backend = backend_launch_active()
+        ent = None if backend else _FAST_CACHE.get(key)
         if ent is not None:
             try:
                 ent[0](
@@ -437,7 +442,8 @@ def _launch_flat_group(dtype, n, group):
                 _FAST_CACHE.pop(key, None)
         ck = _log2_flat_fused[(nt, nc)](*args, n, nt, tile, even)
         try:
-            _FAST_CACHE[key] = (ck.foreach_log2_, ck.function, ck.packed_metadata)
+            if not backend:
+                _FAST_CACHE[key] = (ck.foreach_log2_, ck.function, ck.packed_metadata)
         except Exception:
             pass
 

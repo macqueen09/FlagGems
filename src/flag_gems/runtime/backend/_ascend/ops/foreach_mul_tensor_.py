@@ -30,6 +30,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.libentry import backend_launch_active
+
 logger = logging.getLogger(__name__)
 
 _MAX_DIMS = 4
@@ -394,7 +396,8 @@ def _launch_fused(slots, other):
         + (n3 + block - 1) // block
     )
     args = (x0, x1, x2, x3, other, n0, n1, n2, n3, block, mode, k)
-    if _FAST_OK:
+    fast_launch = _FAST_OK and not backend_launch_active()
+    if fast_launch:
         # Reuse the compiled kernel's own launcher once this exact
         # specialization (dtype, block, slot count, sizes, pointer alignment)
         # has been launched through the normal path at least once.
@@ -438,7 +441,12 @@ def _launch_fused(slots, other):
         NSLOT=k,
         num_stages=_NUM_STAGES,
     )
-    if _FAST_OK and kernel is not None and not hasattr(kernel, "result"):
+    if (
+        fast_launch
+        and _FAST_OK
+        and kernel is not None
+        and not hasattr(kernel, "result")
+    ):
         _LAUNCH_CACHE[key] = kernel
 
 

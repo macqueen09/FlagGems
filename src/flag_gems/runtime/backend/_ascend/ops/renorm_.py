@@ -575,7 +575,8 @@ def _plan(x, pv, dim, mv, key):
         BLOCK = 256
         grid = (triton.cdiv(numel, BLOCK),)
         kernel = _renorm_elem_kernel[grid](x, numel, pv, mv, PMODE=pmode, BLOCK=BLOCK)
-        _PLAN[key] = _make_launcher(kernel, grid, (numel,), (pmode, BLOCK))
+        if key is not None:
+            _PLAN[key] = _make_launcher(kernel, grid, (numel,), (pmode, BLOCK))
         return x
 
     packed = [(1, 0)] * _MAX_R
@@ -631,12 +632,13 @@ def _plan(x, pv, dim, mv, key):
             MASKED=masked,
             INT64=int64,
         )
-        _PLAN[key] = _make_launcher(
-            kernel,
-            grid,
-            (K, N, s_dim, u0),
-            (pmode, orient, BM, BJ, single, masked, int64),
-        )
+        if key is not None:
+            _PLAN[key] = _make_launcher(
+                kernel,
+                grid,
+                (K, N, s_dim, u0),
+                (pmode, orient, BM, BJ, single, masked, int64),
+            )
         return x
 
     _renorm_kernel[grid](
@@ -679,6 +681,10 @@ def renorm_(self, p, dim, maxnorm):
     x = self
     pv = float(p)
     mv = float(maxnorm)
+    from flag_gems.utils.libentry import backend_launch_active
+
+    if backend_launch_active():
+        return _plan(x, pv, dim, mv, None)
     key = (x.shape, x.stride(), x.dtype, int(dim), pv)
     launch = _PLAN.get(key)
     if launch is not None:

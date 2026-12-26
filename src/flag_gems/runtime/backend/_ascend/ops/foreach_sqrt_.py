@@ -46,6 +46,8 @@ import torch
 import triton
 import triton.language as tl
 
+from flag_gems.utils.libentry import backend_launch_active
+
 logger = logging.getLogger(__name__)
 
 try:  # pragma: no cover - availability probe
@@ -418,7 +420,7 @@ def _launch_flat(t, n):
     aligned = not (t.data_ptr() & 15)
     key = (dt, block, i64, half, dev)
     values = (t, n, block, i64, half, tdt)
-    if aligned:
+    if aligned and not backend_launch_active():
         entry = _FAST_FLAT.get(key)
         if entry is None:
             _sqrt_flat_kernel[grid](*values)
@@ -452,7 +454,7 @@ def _launch_multi(batch, dt):
     half = _is_half(dt)
     tdt = _TL_DTYPE[dt]
     values = tuple(tensors) + tuple(numels) + (block, i64, half, tdt)
-    if aligned:
+    if aligned and not backend_launch_active():
         dev = batch[0][0].device.index or 0
         key = (dt, block, i64, half, dev)
         entry = _FAST_MULTI.get(key)

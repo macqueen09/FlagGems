@@ -121,6 +121,13 @@ def _probe_tensorview():
     except Exception as exc:  # noqa: BLE001
         return None, "triton.experimental.tle is unusable (%r)" % (exc,)
 
+    # The portable frontend uses masked lane transfers. Keep the vendor
+    # default unchanged unless this route has explicitly been enabled.
+    if getattr(tile_load, "__module__", "").endswith(".dsa.tensorview") and os.getenv(
+        "FLAGGEMS_TLE_ROUTE", "off"
+    ) not in ("agent", "tle"):
+        return None, "portable TensorView requires an active TLE route"
+
     missing = []
     for name, required in _REQUIRED_TLE.items():
         try:
@@ -230,7 +237,7 @@ def tensorview_call(op_name, fast_fn, generic_fn, *args, **kwargs):
         compile_error = _is_compile_error(exc)
         if not compile_error and not _raised_inside_triton(exc):
             raise
-        if _STRICT:
+        if _STRICT or os.getenv("FLAGGEMS_TLE_ROUTE") in ("agent", "tle"):
             raise
         _state = _BAD
         logger.warning(

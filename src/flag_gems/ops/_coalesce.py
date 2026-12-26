@@ -58,6 +58,7 @@ import triton.language as tl
 
 from flag_gems import runtime
 from flag_gems.runtime import device as runtime_device
+from flag_gems.utils.libentry import backend_launch_active
 
 logger = logging.getLogger(__name__)
 
@@ -980,6 +981,9 @@ _KX2_KRB_CACHE = {}
 
 
 def _kx2_launch(stream, dev_idx, fn, grid, targs, iargs, kw, kextra=None):
+    if backend_launch_active():
+        fn[grid](*targs, *iargs, **dict(kw))
+        return
     key = (id(fn), dev_idx, grid, len(iargs), kw, kextra)
     ent = _KX2_LAUNCH_CACHE.get(key)
     if ent is None:

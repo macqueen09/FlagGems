@@ -18,6 +18,8 @@ import logging
 import triton
 import triton.language as tl
 
+from flag_gems.utils.libentry import backend_launch_active
+
 logger = logging.getLogger(__name__)
 
 # A fixed program count (a few waves over the vector cores) keeps the compiled
@@ -148,7 +150,8 @@ def _launch_flat(x, numel, ntiles, nprog, dev):
     skips the JIT binder/specialization/cache-key work."""
     global _GET_STREAM
     key = (dev, x.dtype, numel, ntiles, nprog)
-    ent = _FAST.get(key)
+    backend = backend_launch_active()
+    ent = None if backend else _FAST.get(key)
     if ent is not None:
         get_stream = _GET_STREAM
         if get_stream is None:
@@ -184,7 +187,7 @@ def _launch_flat(x, numel, ntiles, nprog, dev):
     ck = _acosh_flat_kernel[(nprog,)](
         x, x, numel, ntiles, nprog, BLOCK=_BLOCK, SALT=_SALT
     )
-    if len(_FAST) < _FAST_MAX:
+    if not backend and len(_FAST) < _FAST_MAX:
         try:
             if hasattr(ck, "result"):
                 ck = ck.result()

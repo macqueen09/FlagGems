@@ -40,6 +40,8 @@ import logging
 import triton
 import triton.language as tl
 
+from flag_gems.utils.libentry import backend_launch_active
+
 from .. import native_runtime
 
 logger = logging.getLogger(__name__)
@@ -230,7 +232,7 @@ def run(A):
         cache = _cache_small
         block = _BLOCK_SMALL
 
-    if n > _MAX_I32:
+    if n > _MAX_I32 or backend_launch_active():
         _rad2deg_contig_kernel[(-(-n // block),)](A, n, BLOCK=block)
         return A
     device = A.get_device()

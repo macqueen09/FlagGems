@@ -292,7 +292,9 @@ def _row_select(
     DESC: tl.constexpr,
 ):
     with al.scope(core_mode="vector"):
-        CHUNK: tl.constexpr = 4096 if N == 4096 else 8192
+        # A bounded Agent launch can select from one smaller power-of-two
+        # tile. Keep the existing chunk size for all original large rows.
+        CHUNK: tl.constexpr = N if N <= 8192 else 8192
         SCAN: tl.constexpr = N
         cc = tl.arange(0, CHUNK)
         kk = tl.arange(0, K)
@@ -432,6 +434,12 @@ def topk_w8a16_fp8(
     if k == 0 or m == 0:
         return out, indices
     with torch_device_fn.device(x_fp8.device):
+        from flag_gems.runtime.backend._ascend.tle import mode
+
+        if mode() == "agent":
+            from flag_gems.runtime.backend._ascend.tle.quantized import fp8_topk
+
+            return fp8_topk(x_fp8, x_scale, k, largest, group_size, out, indices)
         _prepare()
         e5 = x_fp8.dtype == torch.float8_e5m2
         # Ascend AICPU StridedSlice does not support float8 inputs, so a

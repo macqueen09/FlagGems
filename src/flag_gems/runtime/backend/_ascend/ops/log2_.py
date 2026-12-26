@@ -27,6 +27,7 @@ import triton
 import triton.language as tl
 
 from flag_gems.runtime import torch_device_fn
+from flag_gems.utils.libentry import backend_launch_active
 
 from .. import native_runtime
 
@@ -385,7 +386,7 @@ def _triton_run(A):
         _launch_strided(A, n)
         return A
     pointer = A.data_ptr()
-    if pointer & 15:
+    if pointer & 15 or backend_launch_active():
         _launch_strided(A, n)
         return A
     key = (A.dtype, n, A.get_device())

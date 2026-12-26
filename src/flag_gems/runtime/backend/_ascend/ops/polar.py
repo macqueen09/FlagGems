@@ -35,8 +35,8 @@ config_ = CodeGenConfig(
 
 @pointwise_dynamic(
     promotion_methods=[
-        ((0, 1), "DEFAULT"),
-        ((0, 1), "DEFAULT"),
+        (0, 1, "DEFAULT"),
+        (0, 1, "DEFAULT"),
     ],
     num_outputs=2,
     config=config_,

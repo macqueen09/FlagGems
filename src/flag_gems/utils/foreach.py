@@ -43,6 +43,7 @@ except ImportError:  # older triton / flagtree builds without knobs
     knobs = None
 
 from flag_gems.runtime import device as _runtime_device
+from flag_gems.utils.libentry import backend_launch_active
 
 logger = logging.getLogger(__name__)
 
@@ -1435,6 +1436,9 @@ def _launch_executor_kernel(
     dt_out: Any,
     block: int,
 ) -> None:
+    if backend_launch_active():
+        kernel[grid](meta, fn, nt, dt_in, dt_out, block)
+        return
     last = _LAST_UNARY_REPLAY[0]
     if (
         last is not None
@@ -2634,6 +2638,9 @@ def _launch_binary_kernel(
     # and the closure it calls has already captured everything but the stream,
     # which is still read per call so a launch issued under a different
     # ``torch.cuda.stream`` lands on the stream current at launch time.
+    if backend_launch_active():
+        kernel[grid](meta, fn, nt, a_dt, b_dt, out_dt, alpha, b_scalar, block)
+        return
     last = _LAST_BINARY_REPLAY[0]
     if (
         last is not None
@@ -3108,6 +3115,21 @@ def _launch_scalar_kernel(
     block: int,
     kernel: Callable = foreach_binary_scalar_kernel,
 ) -> None:
+    if backend_launch_active():
+        kernel[grid](
+            meta,
+            scalar_buf,
+            scalar_value,
+            fn,
+            nt,
+            a_dt,
+            out_dt,
+            s_dt,
+            alpha,
+            by_value,
+            block,
+        )
+        return
     key = (
         kernel,
         meta.device,
@@ -3628,6 +3650,21 @@ def _launch_ternary_kernel(
     miss, an installed launch hook, or a launcher that raises all take
     Triton's normal dispatch.
     """
+    if backend_launch_active():
+        kernel[grid](
+            meta,
+            scalar_buf,
+            scalar_value,
+            fn,
+            nt,
+            dt_in,
+            dt_out,
+            s_dt,
+            by_value,
+            block,
+            swap,
+        )
+        return
     hooks_absent = _hooks_absent()
     last = _TERNARY_LAST
     key = None
