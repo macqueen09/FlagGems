@@ -66,6 +66,9 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         NT = tl.cdiv(T, BT)
         boh = i_n * NT
 
+    # The wrapper stores gates as [B, H, T], with one batch for packed inputs.
+    gate_start = bos if IS_VARLEN else bos * H
+
     stride_v = H * V
     stride_k = Hg * K
     stride_w = H * K
@@ -102,12 +105,14 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             p_h1_bv1, b_h1_bv1.to(p_h1_bv1.dtype.element_ty), boundary_check=(0, 1)
         )
 
-        p_h1_bv2 = tl.make_block_ptr(
-            h_base, (K, V), (V, 1), (0, v_start2), (128, 64), (1, 0)
-        )
-        tl.store(
-            p_h1_bv2, b_h1_bv2.to(p_h1_bv2.dtype.element_ty), boundary_check=(0, 1)
-        )
+        # Skip a wholly out-of-range second block on narrow values.
+        if V > 64:
+            p_h1_bv2 = tl.make_block_ptr(
+                h_base, (K, V), (V, 1), (0, v_start2), (128, 64), (1, 0)
+            )
+            tl.store(
+                p_h1_bv2, b_h1_bv2.to(p_h1_bv2.dtype.element_ty), boundary_check=(0, 1)
+            )
 
         offs_t_wv = (i_t * BT + tl.arange(0, BT))[:, None]
         offs_k_wv = tl.arange(0, 128)[None, :]
@@ -126,11 +131,11 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         v_new_base = v_new + bos * H * V + i_h * V
 
         last_idx = min((i_t + 1) * BT, T) - 1
-        b_g_last = tl.load(g + bos + i_h * T_max + last_idx)
+        b_g_last = tl.load(g + gate_start + i_h * T_max + last_idx)
 
         offs_t = i_t * BT + tl.arange(0, BT)
         mask_t = offs_t < T
-        g_ptr = g + bos + i_h * T_max
+        g_ptr = g + gate_start + i_h * T_max
         b_g = tl.load(g_ptr + offs_t, mask=mask_t, other=0.0)
 
         b_g = safe_exp(b_g_last - b_g)
@@ -165,31 +170,34 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         b_v_new1 = b_v_new1.to(k.dtype.element_ty)
         b_h1_bv1 += tl.dot(b_k, b_v_new1)
 
-        mask_v2 = (offs_t_v < T) & (offs_v2 < V)
-        ptr_v2 = v_base + offs_t_v * stride_v + offs_v2 * 1
-        b_v2 = tl.load(ptr_v2, mask=mask_v2, other=0.0)
-        b_v_new2 = b_v2.to(tl.float32)
-        b_v_new2 -= tl.dot(b_w, b_h1_bv2.to(b_w.dtype))
+        if V > 64:
+            mask_v2 = (offs_t_v < T) & (offs_v2 < V)
+            ptr_v2 = v_base + offs_t_v * stride_v + offs_v2 * 1
+            b_v2 = tl.load(ptr_v2, mask=mask_v2, other=0.0)
+            b_v_new2 = b_v2.to(tl.float32)
+            b_v_new2 -= tl.dot(b_w, b_h1_bv2.to(b_w.dtype))
 
-        if SAVE_NEW_VALUE:
-            p_v_new2 = tl.make_block_ptr(
-                v_new_base,
-                (T, V),
-                (stride_v, 1),
-                (i_t * BT, v_start2),
-                (BT, 64),
-                (1, 0),
-            )
-            tl.store(
-                p_v_new2, b_v_new2.to(p_v_new2.dtype.element_ty), boundary_check=(0, 1)
-            )
+            if SAVE_NEW_VALUE:
+                p_v_new2 = tl.make_block_ptr(
+                    v_new_base,
+                    (T, V),
+                    (stride_v, 1),
+                    (i_t * BT, v_start2),
+                    (BT, 64),
+                    (1, 0),
+                )
+                tl.store(
+                    p_v_new2,
+                    b_v_new2.to(p_v_new2.dtype.element_ty),
+                    boundary_check=(0, 1),
+                )
 
-        if USE_G:
-            b_v_new2 = b_v_new2 * b_g[:, None]
-            b_h1_bv2 = b_h1_bv2 * b_g_last
+            if USE_G:
+                b_v_new2 = b_v_new2 * b_g[:, None]
+                b_h1_bv2 = b_h1_bv2 * b_g_last
 
-        b_v_new2 = b_v_new2.to(k.dtype.element_ty)
-        b_h1_bv2 += tl.dot(b_k, b_v_new2)
+            b_v_new2 = b_v_new2.to(k.dtype.element_ty)
+            b_h1_bv2 += tl.dot(b_k, b_v_new2)
 
     # epilogue
     if STORE_FINAL_STATE:
@@ -202,12 +210,15 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             p_ht1_bv1, b_h1_bv1.to(p_ht1_bv1.dtype.element_ty), boundary_check=(0, 1)
         )
 
-        p_ht1_bv2 = tl.make_block_ptr(
-            ht_ptr, (K, V), (V, 1), (0, v_start2), (128, 64), (1, 0)
-        )
-        tl.store(
-            p_ht1_bv2, b_h1_bv2.to(p_ht1_bv2.dtype.element_ty), boundary_check=(0, 1)
-        )
+        if V > 64:
+            p_ht1_bv2 = tl.make_block_ptr(
+                ht_ptr, (K, V), (V, 1), (0, v_start2), (128, 64), (1, 0)
+            )
+            tl.store(
+                p_ht1_bv2,
+                b_h1_bv2.to(p_ht1_bv2.dtype.element_ty),
+                boundary_check=(0, 1),
+            )
 
 
 def chunk_gated_delta_rule_fwd_h(
