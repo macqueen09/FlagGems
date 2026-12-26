@@ -41,35 +41,39 @@ def recompute_w_u_fwd_kernel(
     T_max = T
     i_t_o = tl.program_id(0)
 
-    for i_bh in range(H):
-        i_b, i_h = i_bh // H, i_bh % H
-        if IS_VARLEN:
-            i_n, i_t = (
-                tl.load(chunk_indices + i_t_o * 2).to(tl.int32),
-                tl.load(chunk_indices + i_t_o * 2 + 1).to(tl.int32),
-            )
-            bos, eos = (
-                tl.load(cu_seqlens + i_n).to(tl.int32),
-                tl.load(cu_seqlens + i_n + 1).to(tl.int32),
-            )
-            T = eos - bos
-        else:
-            bos, eos = i_b * T, i_b * T + T
+    if IS_VARLEN:
+        i_n, i_t = (
+            tl.load(chunk_indices + i_t_o * 2).to(tl.int32),
+            tl.load(chunk_indices + i_t_o * 2 + 1).to(tl.int32),
+        )
+        bos, eos = (
+            tl.load(cu_seqlens + i_n).to(tl.int32),
+            tl.load(cu_seqlens + i_n + 1).to(tl.int32),
+        )
+        T = eos - bos
+        gate_start = bos
+    else:
+        i_t = i_t_o
+        bos = tl.program_id(1) * T
+        gate_start = bos * H
 
-        offs_t = tl.arange(0, BT)
-        global_offs_t = i_t * BT + offs_t
-        mask_t = global_offs_t < T
+    offs_t = tl.arange(0, BT)
+    global_offs_t = i_t * BT + offs_t
+    mask_t = global_offs_t < T
 
-        offs_t_2d = global_offs_t[:, None]
-        offs_bt = tl.arange(0, BT)[None, :]
+    offs_t_2d = global_offs_t[:, None]
+    offs_bt = tl.arange(0, BT)[None, :]
+    for i_h in range(H):
         ptr_A = A + (bos * H + i_h) * BT + offs_t_2d * (H * BT) + offs_bt * 1
         mask_A = mask_t[:, None]
         b_A = tl.load(ptr_A, mask=mask_A, other=0.0).to(tl.float32)
 
-        ptr_g = g + bos + i_h * T_max + global_offs_t
+        # g and beta are transposed to [B, H, T] (one batch for packed inputs).
+        gate_offsets = gate_start + i_h * T_max + global_offs_t
+        ptr_g = g + gate_offsets
         b_g = tl.exp(tl.load(ptr_g, mask=mask_t, other=0.0)).to(tl.float32)
 
-        ptr_beta = beta + bos + i_h * T_max + global_offs_t
+        ptr_beta = beta + gate_offsets
         b_beta = tl.load(ptr_beta, mask=mask_t, other=0.0).to(tl.float32)
 
         for i_v in range(tl.cdiv(V, BV)):

@@ -21,6 +21,39 @@ from flag_gems.deprecated.FLA.chunk import naive_chunk_gated_delta_rule_fwd
 
 
 @pytest.mark.chunk_gated_delta_rule_fwd
+@pytest.mark.skipif(flag_gems.vendor_name != "ascend", reason="Ascend WY kernel")
+@pytest.mark.parametrize("batch,lengths", [(2, [79]), (3, [128]), (1, [37, 101])])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_ascend_recompute_w_u_batch_and_chunk_offsets(batch, lengths, dtype):
+    from flag_gems.runtime.backend._ascend.fla.wy_fast import recompute_w_u_fwd
+
+    t, heads, groups, bt = sum(lengths), 4, 2, 64
+    rng = torch.Generator().manual_seed(42)
+    k = torch.rand(batch, t, groups, 48, generator=rng).to(dtype)
+    v = torch.rand(batch, t, heads, 80, generator=rng).to(dtype)
+    beta = torch.rand(batch, t, heads, generator=rng).to(dtype)
+    g = -torch.rand(batch, t, heads, generator=rng)
+
+    # An identity matrix per chunk leaves just the head expansion and gates.
+    rows = torch.cat([torch.arange(n) % bt for n in lengths])
+    a = torch.eye(bt, dtype=dtype)[rows].view(1, t, 1, bt)
+    a = a.expand(batch, t, heads, bt).contiguous()
+    cu_seqlens = None
+    if len(lengths) > 1:
+        cu_seqlens = torch.tensor([0, *lengths]).cumsum(0).to(flag_gems.device)
+
+    w, u = recompute_w_u_fwd(
+        *(x.to(flag_gems.device) for x in (k, v, beta, g, a)), cu_seqlens=cu_seqlens
+    )
+
+    expanded_k = k.float().repeat_interleave(heads // groups, dim=2)
+    expected_w = expanded_k * (beta.float() * g.exp()).unsqueeze(-1)
+    expected_u = v.float() * beta.float().unsqueeze(-1)
+    torch.testing.assert_close(w.cpu(), expected_w.to(dtype))
+    torch.testing.assert_close(u.cpu(), expected_u.to(dtype))
+
+
+@pytest.mark.chunk_gated_delta_rule_fwd
 @pytest.mark.xfail(
     reason="Triton 3.6.0 compilation error on Hopper: 'ttng.warp_group_dot' op pipeliner issue"
 )
