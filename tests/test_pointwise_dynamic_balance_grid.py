@@ -73,6 +73,27 @@ def test_codegen_config_accepts_balance_grid_opt_in():
     assert config.balance_grid is True
 
 
+@pytest.mark.parametrize("ndim", [1, 2, 3])
+@pytest.mark.parametrize("prefer_block_pointer", [False, True])
+@pytest.mark.parametrize("balance_grid", [False, True])
+def test_materialize_reuses_generated_kernel(ndim, prefer_block_pointer, balance_grid):
+    @triton.jit
+    def copy_scalar(x):
+        return x
+
+    config = CommonCodeGenConfig(
+        4, (3, 1, 1), 4, prefer_block_pointer, False, balance_grid=balance_grid
+    )
+    fn = common_pointwise_dynamic(
+        copy_scalar, num_inputs=1, promotion_methods=[(0, "DEFAULT")], config=config
+    )
+
+    materialized = fn.materialize(ndim)
+    assert materialized.ndim == ndim
+    assert materialized.kernel_info is fn.get_kernel_info(ndim)
+    assert fn.materialize(ndim) is materialized
+
+
 def test_balanced_grid_partition_covers_each_tile_once():
     module = importlib.import_module("flag_gems.utils.pointwise_dynamic")
     helper = getattr(module, "_balanced_grid_partition")

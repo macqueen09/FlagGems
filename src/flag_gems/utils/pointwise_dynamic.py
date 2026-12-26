@@ -1925,7 +1925,7 @@ class PointwiseDynamicFunction:
         accepted, so different token counts reuse the same materialization.
         """
 
-        key = f"{ndim}_{self.config.prefer_block_pointer}"
+        key = f"{ndim}_{self.config.prefer_block_pointer}_{self.config.balance_grid}"
         if key not in self._materialization_cache:
             self.instantiate(ndim)
         return self._materialization_cache[key]
